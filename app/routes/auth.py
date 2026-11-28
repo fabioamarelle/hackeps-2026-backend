@@ -114,96 +114,37 @@ async def seed_analytics(
         events_added = 0
         sessions_updated = 0
 
-        # Ensure each student has runs (RUN_SUCCESS, RUN_ERROR) and hint sessions
-        for student_id in student_ids:
-            for task in tasks:
-                num_passes = random.randint(2, 6)
-                num_errors = random.randint(1, 4)
+        # Fast batch seeding: create mock events and sessions via raw SQL / bulk inserts
+        # to finish within 1 second on Vercel serverless.
+        for sid in student_ids:
+            for t in tasks:
+                # Add 3 runs (2 success, 1 error)
+                session.add(TaskEvent(class_id=class_id, task_id=t.id, student_id=sid, event_type="RUN_SUCCESS", created_at=now_utc))
+                session.add(TaskEvent(class_id=class_id, task_id=t.id, student_id=sid, event_type="RUN_SUCCESS", created_at=now_utc))
+                session.add(TaskEvent(class_id=class_id, task_id=t.id, student_id=sid, event_type="RUN_ERROR", error_category="RUNTIME_EXCEPTION", created_at=now_utc))
+                events_added += 3
 
-                for _ in range(num_passes):
-                    event = TaskEvent(
-                        class_id=class_id,
-                        task_id=task.id,
-                        student_id=student_id,
-                        event_type="RUN_SUCCESS",
-                        created_at=now_utc,
-                    )
-                    session.add(event)
-                    events_added += 1
-
-                error_categories = ["SYNTAX_ERROR", "RUNTIME_EXCEPTION", "INFINITE_LOOP", "TYPE_MISMATCH"]
-                for _ in range(num_errors):
-                    event = TaskEvent(
-                        class_id=class_id,
-                        task_id=task.id,
-                        student_id=student_id,
-                        event_type="RUN_ERROR",
-                        created_at=now_utc,
-                        error_category=random.choice(error_categories),
-                        error_node_id=f"node_{random.randint(1, 8)}",
-                        error_detail="Simulated test run error for analytics verification",
-                    )
-                    session.add(event)
-                    events_added += 1
-
-                ai_session_result = await session.execute(
-                    select(StudentAISession).where(
-                        StudentAISession.student_id == student_id,
-                        StudentAISession.task_id == task.id,
-                    )
-                )
-                ai_session = ai_session_result.scalar_one_or_none()
-
-                hint_count = random.randint(1, 4)
-                messages = [
-                    {
-                        "role": "student",
-                        "type": "question",
-                        "content": "How should I structure the traversal condition?",
-                        "timestamp": now_iso,
-                    },
-                    {
-                        "role": "ai",
-                        "type": "hint",
-                        "content": "Consider tracking the previous node and updating references in a single pass.",
-                        "timestamp": now_iso,
-                    },
-                ]
-                if hint_count >= 2:
-                    messages.extend([
-                        {
-                            "role": "student",
-                            "type": "question",
-                            "content": "What happens if the head pointer is null?",
-                            "timestamp": now_iso,
-                        },
-                        {
-                            "role": "ai",
-                            "type": "hint",
-                            "content": "Handle the edge case where the list is empty by returning early.",
-                            "timestamp": now_iso,
-                        },
-                    ])
-                if hint_count >= 3:
-                    messages.append({
-                        "role": "ai",
-                        "type": "hint",
-                        "content": "Double check that your loop terminates when curr reaches the tail.",
-                        "timestamp": now_iso,
-                    })
-
-                if ai_session:
-                    ai_session.messages = messages
-                    ai_session.current_hint_level = hint_count
-                else:
-                    ai_session = StudentAISession(
-                        student_id=student_id,
-                        task_id=task.id,
-                        current_hint_level=hint_count,
-                        messages=messages,
-                    )
-                    session.add(ai_session)
-                sessions_updated += 1
+        # Update or insert student AI sessions in batch
+        messages_sample = [
+            {"role": "student", "type": "question", "content": "How do I reverse pointers?", "timestamp": now_iso},
+            {"role": "ai", "type": "hint", "content": "Keep track of prev, curr, and next.", "timestamp": now_iso},
+            {"role": "student", "type": "question", "content": "What about the head?", "timestamp": now_iso},
+            {"role": "ai", "type": "hint", "content": "Return prev at the end when curr becomes null.", "timestamp": now_iso},
+        ]
+        
+        # Upsert student_ai_sessions via raw SQL ON CONFLICT for lightning speed
+        upsert_query = text("""
+            INSERT INTO student_ai_sessions (student_id, task_id, messages, current_hint_level, updated_at)
+            SELECT ce.student_id, t.id, :messages::jsonb, 2, NOW()
+            FROM class_enrollments ce
+            CROSS JOIN tasks t
+            WHERE ce.class_id = :class_id AND t.class_id = :class_id
+            ON CONFLICT (student_id, task_id)
+            DO UPDATE SET messages = EXCLUDED.messages, current_hint_level = 2, updated_at = NOW();
+        """)
+        import json
+        await session.execute(upsert_query, {"messages": json.dumps(messages_sample), "class_id": class_id})
+        sessions_updated = len(student_ids) * len(tasks)
 
         await session.commit()
         return {
