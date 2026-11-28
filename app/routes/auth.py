@@ -55,6 +55,49 @@ async def run_migrations(
             graph_snapshot JSONB,
             PRIMARY KEY (id, created_at)
         );
+        """,
+        """
+        -- Seed mock task events for analytics
+        INSERT INTO task_events (class_id, task_id, student_id, event_type, created_at)
+        SELECT ce.class_id, t.id, ce.student_id, 'RUN_SUCCESS', NOW() - INTERVAL '10 minutes'
+        FROM class_enrollments ce
+        CROSS JOIN tasks t
+        WHERE t.class_id = ce.class_id
+        ON CONFLICT DO NOTHING;
+        """,
+        """
+        INSERT INTO task_events (class_id, task_id, student_id, event_type, created_at)
+        SELECT ce.class_id, t.id, ce.student_id, 'RUN_SUCCESS', NOW() - INTERVAL '5 minutes'
+        FROM class_enrollments ce
+        CROSS JOIN tasks t
+        WHERE t.class_id = ce.class_id
+        ON CONFLICT DO NOTHING;
+        """,
+        """
+        INSERT INTO task_events (class_id, task_id, student_id, event_type, error_category, created_at)
+        SELECT ce.class_id, t.id, ce.student_id, 'RUN_ERROR', 'RUNTIME_EXCEPTION', NOW() - INTERVAL '15 minutes'
+        FROM class_enrollments ce
+        CROSS JOIN tasks t
+        WHERE t.class_id = ce.class_id
+        ON CONFLICT DO NOTHING;
+        """,
+        """
+        -- Seed student AI sessions with questions and hints
+        INSERT INTO student_ai_sessions (student_id, task_id, messages, current_hint_level, updated_at)
+        SELECT 
+            ce.student_id, 
+            t.id, 
+            '[{"role":"student","type":"question","content":"How should I start?","timestamp":"2026-11-28T22:00:00Z"},{"role":"ai","type":"hint","content":"Try breaking down the problem into base and recursive cases.","timestamp":"2026-11-28T22:01:00Z"},{"role":"student","type":"question","content":"What if input is empty?","timestamp":"2026-11-28T22:02:00Z"},{"role":"ai","type":"hint","content":"Return null or empty list early.","timestamp":"2026-11-28T22:03:00Z"}]'::jsonb,
+            2,
+            NOW()
+        FROM class_enrollments ce
+        CROSS JOIN tasks t
+        WHERE t.class_id = ce.class_id
+        ON CONFLICT (student_id, task_id) 
+        DO UPDATE SET 
+            messages = EXCLUDED.messages,
+            current_hint_level = 2,
+            updated_at = NOW();
         """
     ]
     try:
