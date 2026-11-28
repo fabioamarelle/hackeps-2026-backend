@@ -47,6 +47,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app_settings.analytics_min_active_students
         )
         app.state.analytics_min_new_events = app_settings.analytics_min_new_events
+
+        # Auto-run idempotent schema migrations to ensure DB columns exist
+        try:
+            async with engine.begin() as conn:
+                from sqlalchemy import text
+                await conn.execute(text("""
+                    ALTER TABLE student_task_progress
+                        ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
+                        ADD COLUMN IF NOT EXISTS teacher_grade NUMERIC(3, 1),
+                        ADD COLUMN IF NOT EXISTS teacher_feedback TEXT,
+                        ADD COLUMN IF NOT EXISTS graded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+                        ADD COLUMN IF NOT EXISTS graded_at TIMESTAMPTZ;
+
+                    ALTER TABLE class_ai_insights
+                        ALTER COLUMN task_id DROP NOT NULL;
+                """))
+        except Exception as e:
+            print("Auto-migration warning:", e)
         try:
             yield
         finally:
