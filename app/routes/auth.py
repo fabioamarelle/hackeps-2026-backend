@@ -67,6 +67,155 @@ async def run_migrations(
 
 
 @router.post(
+    "/seed-analytics", status_code=status.HTTP_200_OK
+)
+async def seed_analytics(
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from datetime import datetime, timezone
+    import random
+    from sqlalchemy import select, text
+    from app.models import Class, ClassEnrollment, Task, TaskEvent, StudentAISession
+
+    # Find the populated class
+    classes_result = await session.execute(
+        select(Class).where(Class.name.ilike("%Algorithmic Foundations%"))
+    )
+    classroom = classes_result.scalar_one_or_none()
+    if not classroom:
+        # fallback to any class
+        classes_result = await session.execute(select(Class).limit(1))
+        classroom = classes_result.scalar_one_or_none()
+        if not classroom:
+            return {"status": "error", "message": "No class found"}
+
+    class_id = classroom.id
+
+    # Get enrolled students
+    enrollments_result = await session.execute(
+        select(ClassEnrollment.student_id).where(ClassEnrollment.class_id == class_id)
+    )
+    student_ids = [row[0] for row in enrollments_result.all()]
+    if not student_ids:
+        return {"status": "error", "message": "No students enrolled in class"}
+
+    # Get tasks
+    tasks_result = await session.execute(
+        select(Task).where(Task.class_id == class_id)
+    )
+    tasks = [row[0] for row in tasks_result.all()]
+    if not tasks:
+        return {"status": "error", "message": "No tasks in class"}
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+
+    events_added = 0
+    sessions_updated = 0
+
+    # Ensure each student has runs (RUN_SUCCESS, RUN_ERROR) and hint sessions
+    for student_id in student_ids:
+        for task in tasks:
+            # 1. Add Task Events (runs)
+            # 3 to 7 runs per student-task: some pass, some error
+            num_passes = random.randint(2, 6)
+            num_errors = random.randint(1, 4)
+
+            for _ in range(num_passes):
+                event = TaskEvent(
+                    class_id=class_id,
+                    task_id=task.id,
+                    student_id=student_id,
+                    event_type="RUN_SUCCESS",
+                )
+                session.add(event)
+                events_added += 1
+
+            error_categories = ["SYNTAX_ERROR", "RUNTIME_EXCEPTION", "INFINITE_LOOP", "TYPE_MISMATCH"]
+            for _ in range(num_errors):
+                event = TaskEvent(
+                    class_id=class_id,
+                    task_id=task.id,
+                    student_id=student_id,
+                    event_type="RUN_ERROR",
+                    error_category=random.choice(error_categories),
+                    error_node_id=f"node_{random.randint(1, 8)}",
+                    error_detail="Simulated test run error for analytics verification",
+                )
+                session.add(event)
+                events_added += 1
+
+            # 2. Add / Update StudentAISession with hints
+            ai_session_result = await session.execute(
+                select(StudentAISession).where(
+                    StudentAISession.student_id == student_id,
+                    StudentAISession.task_id == task.id,
+                )
+            )
+            ai_session = ai_session_result.scalar_one_or_none()
+
+            hint_count = random.randint(1, 4)
+            messages = [
+                {
+                    "role": "student",
+                    "type": "question",
+                    "content": "How should I structure the traversal condition?",
+                    "timestamp": now_iso,
+                },
+                {
+                    "role": "ai",
+                    "type": "hint",
+                    "content": "Consider tracking the previous node and updating references in a single pass.",
+                    "timestamp": now_iso,
+                },
+            ]
+            if hint_count >= 2:
+                messages.extend([
+                    {
+                        "role": "student",
+                        "type": "question",
+                        "content": "What happens if the head pointer is null?",
+                        "timestamp": now_iso,
+                    },
+                    {
+                        "role": "ai",
+                        "type": "hint",
+                        "content": "Handle the edge case where the list is empty by returning early.",
+                        "timestamp": now_iso,
+                    },
+                ])
+            if hint_count >= 3:
+                messages.append({
+                    "role": "ai",
+                    "type": "hint",
+                    "content": "Double check that your loop terminates when curr reaches the tail.",
+                    "timestamp": now_iso,
+                })
+
+            if ai_session:
+                ai_session.messages = messages
+                ai_session.current_hint_level = hint_count
+            else:
+                ai_session = StudentAISession(
+                    student_id=student_id,
+                    task_id=task.id,
+                    current_hint_level=hint_count,
+                    messages=messages,
+                )
+                session.add(ai_session)
+            sessions_updated += 1
+
+    await session.commit()
+    return {
+        "status": "ok",
+        "class_id": str(class_id),
+        "students_count": len(student_ids),
+        "events_added": events_added,
+        "sessions_updated": sessions_updated,
+    }
+
+
+@router.post(
     "/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED
 )
 async def signup(
