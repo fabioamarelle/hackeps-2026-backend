@@ -26,6 +26,32 @@ def _auth_response(request: Request, user: User) -> AuthResponse:
 
 
 @router.post(
+    "/migrate", status_code=status.HTTP_200_OK
+)
+async def run_migrations(
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, str]:
+    from sqlalchemy import text
+    try:
+        await session.execute(text("""
+            ALTER TABLE student_task_progress
+                ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS teacher_grade NUMERIC(3, 1),
+                ADD COLUMN IF NOT EXISTS teacher_feedback TEXT,
+                ADD COLUMN IF NOT EXISTS graded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS graded_at TIMESTAMPTZ;
+
+            ALTER TABLE class_ai_insights
+                ALTER COLUMN task_id DROP NOT NULL;
+        """))
+        await session.commit()
+        return {"status": "ok", "message": "Migrations applied successfully"}
+    except Exception as e:
+        await session.rollback()
+        return {"status": "error", "message": str(e)}
+
+
+@router.post(
     "/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED
 )
 async def signup(
