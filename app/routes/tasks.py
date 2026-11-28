@@ -8,7 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_claims
 from app.database import get_session
-from app.models import Class, ClassAdmin, ClassEnrollment, StudentAISession, Task, User
+from app.models import (
+    Class,
+    ClassAdmin,
+    ClassEnrollment,
+    StudentAISession,
+    StudentTaskProgress,
+    Task,
+    TaskInitialNode,
+    User,
+)
 from app.schemas.tasks import (
     CreateTaskRequest,
     HintAnswerRequest,
@@ -164,6 +173,27 @@ async def create_task(
         due_date=payload.due_date,
     )
     session.add(task)
+    await session.flush()
+    for node_index, node_data in enumerate(payload.starter_graph.get("nodes", [])):
+        session.add(
+            TaskInitialNode(
+                task_id=task.id,
+                node_index=node_index,
+                node_id=(
+                    node_data.get("id")
+                    if isinstance(node_data.get("id"), str)
+                    else None
+                ),
+                node_type=(
+                    node_data.get("type")
+                    if isinstance(node_data.get("type"), str)
+                    else None
+                ),
+                node_data=node_data,
+                position_x=node_data.get("x"),
+                position_y=node_data.get("y"),
+            )
+        )
     await session.commit()
     await session.refresh(task)
     return task
@@ -211,6 +241,27 @@ async def get_class_task(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
         )
     await _ensure_class_access(user, class_id, session)
+    if user.role == "student":
+        progress = await session.scalar(
+            select(StudentTaskProgress)
+            .where(
+                StudentTaskProgress.student_id == user.id,
+                StudentTaskProgress.task_id == task.id,
+            )
+            .with_for_update()
+        )
+        if progress is None:
+            session.add(
+                StudentTaskProgress(
+                    student_id=user.id,
+                    task_id=task.id,
+                    started_at=datetime.now(timezone.utc),
+                )
+            )
+            await session.commit()
+        elif progress.started_at is None:
+            progress.started_at = datetime.now(timezone.utc)
+            await session.commit()
     return TaskResponse.model_validate(task)
 
 

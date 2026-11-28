@@ -30,6 +30,22 @@ def test_openai_model_defaults_to_cost_efficient_model_and_can_be_overridden() -
     assert custom_model_settings.openai_model == "custom-model"
 
 
+def test_class_analytics_thresholds_default_and_can_be_configured() -> None:
+    settings = make_settings()
+    custom_settings = make_settings(
+        analytics_min_events=24,
+        analytics_min_active_students=5,
+        analytics_min_new_events=12,
+    )
+
+    assert settings.analytics_min_events == 12
+    assert settings.analytics_min_active_students == 3
+    assert settings.analytics_min_new_events == 8
+    assert custom_settings.analytics_min_events == 24
+    assert custom_settings.analytics_min_active_students == 5
+    assert custom_settings.analytics_min_new_events == 12
+
+
 def test_local_access_token_defaults_to_one_day() -> None:
     assert make_settings().jwt_access_token_expire_minutes == 1440
 

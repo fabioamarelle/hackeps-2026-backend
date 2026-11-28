@@ -7,10 +7,20 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app.models import Class, ClassAdmin, ClassEnrollment, StudentAISession, Task, User
+from app.models import (
+    Class,
+    ClassAdmin,
+    ClassEnrollment,
+    StudentAISession,
+    StudentTaskProgress,
+    Task,
+    TaskInitialNode,
+    User,
+)
 from app.routes.tasks import (
     create_task,
     generate_hint_question,
+    get_class_task,
     get_task_tutor_session,
     list_class_tasks,
     unlock_task_hint,
@@ -74,6 +84,54 @@ class FakeSession:
             instance.created_at = instance.created_at or datetime.now(timezone.utc)
 
 
+@pytest.mark.asyncio
+async def test_first_student_task_open_records_start_time_only_once() -> None:
+    student = make_user("student")
+    class_id = uuid4()
+    task = Task(
+        id=uuid4(),
+        class_id=class_id,
+        title="Loops",
+        description="Build a loop",
+        theory="Loops repeat steps.",
+        starter_graph={"nodes": [], "edges": []},
+        created_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+    )
+    membership = ClassEnrollment(class_id=class_id, student_id=student.id)
+    first_session = FakeSession([student, task, membership, None])
+
+    response = await get_class_task(
+        class_id=class_id,
+        task_id=task.id,
+        claims={"sub": str(student.id)},
+        session=first_session,  # type: ignore[arg-type]
+    )
+
+    assert response.id == task.id
+    assert first_session.commits == 1
+    progress = first_session.added[0]
+    assert isinstance(progress, StudentTaskProgress)
+    assert progress.started_at is not None
+
+    original_started_at = datetime(2026, 10, 31, tzinfo=timezone.utc)
+    existing_progress = StudentTaskProgress(
+        student_id=student.id,
+        task_id=task.id,
+        started_at=original_started_at,
+    )
+    later_session = FakeSession([student, task, membership, existing_progress])
+
+    await get_class_task(
+        class_id=class_id,
+        task_id=task.id,
+        claims={"sub": str(student.id)},
+        session=later_session,  # type: ignore[arg-type]
+    )
+
+    assert existing_progress.started_at == original_started_at
+    assert later_session.commits == 0
+
+
 class FakeChatCompletions:
     def __init__(self, responses: list[str]) -> None:
         self.responses = iter(responses)
@@ -108,6 +166,18 @@ async def test_class_admin_creates_task_with_theory_and_due_date() -> None:
             title="Loops",
             description="Build a loop",
             theory="A loop repeats a set of steps.",
+            starter_graph={
+                "nodes": [
+                    {
+                        "id": "start-1",
+                        "type": "start",
+                        "x": 120,
+                        "y": 80,
+                        "label": "Start",
+                    }
+                ],
+                "edges": [],
+            },
             due_date=due_date,
         ),
         claims={"sub": str(teacher.id)},
@@ -118,6 +188,15 @@ async def test_class_admin_creates_task_with_theory_and_due_date() -> None:
     assert task.title == "Loops"
     assert task.theory == "A loop repeats a set of steps."
     assert task.due_date == due_date
+    initial_node = session.added[1]
+    assert isinstance(initial_node, TaskInitialNode)
+    assert initial_node.task_id == task.id
+    assert initial_node.node_index == 0
+    assert initial_node.node_id == "start-1"
+    assert initial_node.node_type == "start"
+    assert initial_node.node_data["label"] == "Start"
+    assert initial_node.position_x == 120
+    assert initial_node.position_y == 80
     assert session.commits == 1
 
 
@@ -238,6 +317,22 @@ def test_tutor_requests_require_a_nonempty_student_graph() -> None:
 
     with pytest.raises(ValidationError):
         HintAnswerRequest(answer="I think I know.", graph_snapshot={"nodes": [], "edges": []})
+
+
+def test_task_starter_graph_requires_object_nodes_and_finite_coordinates() -> None:
+    base_payload = {
+        "title": "Loops",
+        "description": "Build a loop",
+        "theory": "Loops repeat.",
+    }
+    with pytest.raises(ValidationError):
+        CreateTaskRequest(**base_payload, starter_graph={"nodes": ["not-a-node"]})
+
+    with pytest.raises(ValidationError):
+        CreateTaskRequest(
+            **base_payload,
+            starter_graph={"nodes": [{"id": "start", "x": "left", "y": 10}]},
+        )
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_cors_allowed_origins, get_settings
+from app.routes.analytics import router as analytics_router
 from app.routes.auth import router as auth_router
 from app.routes.classes import router as classes_router
 from app.routes.tasks import router as tasks_router
@@ -41,6 +42,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         app.state.openai_client = openai_client
         app.state.openai_model = app_settings.openai_model
+        app.state.analytics_min_events = app_settings.analytics_min_events
+        app.state.analytics_min_active_students = (
+            app_settings.analytics_min_active_students
+        )
+        app.state.analytics_min_new_events = app_settings.analytics_min_new_events
         try:
             yield
         finally:
@@ -59,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(classes_router)
     app.include_router(tasks_router)
+    app.include_router(analytics_router)
     return app
 
 

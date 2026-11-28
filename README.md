@@ -1,10 +1,10 @@
 # HackEPS API
 
-FastAPI backend with local email/password registration and login, async PostgreSQL access, class management, tasks, and AI tutoring. Passwords are stored as salted bcrypt hashes; successful signup and login return a short-lived bearer token for the other API routes.
+FastAPI backend with local email/password registration and login, async PostgreSQL access, class management, tasks, AI tutoring, and class analytics. Passwords are stored as salted bcrypt hashes; successful signup and login return a short-lived bearer token for the other API routes.
 
 ## Setup
 
-1. Configure `.env` in the project root with `DATABASE_URL` and a new random `JWT_SECRET_KEY` of at least 32 bytes. For example, generate one with `openssl rand -hex 32`. Add `CORS_ALLOWED_ORIGINS` as a JSON list of the frontend origins, such as `["http://localhost:5173"]`. Add `OPENAI_API_KEY` to enable AI-generated tutor questions and hints; optionally set `OPENAI_MODEL` (defaults to `gpt-4o-mini`). Keep `.env` private.
+1. Configure `.env` in the project root with `DATABASE_URL` and a new random `JWT_SECRET_KEY` of at least 32 bytes. For example, generate one with `openssl rand -hex 32`. Add `CORS_ALLOWED_ORIGINS` as a JSON list of the frontend origins, such as `["http://localhost:5173"]`. Add `OPENAI_API_KEY` to enable AI-generated tutor questions, hints, and class recommendations; optionally set `OPENAI_MODEL` (defaults to `gpt-4o-mini`). Keep `.env` private.
 2. Install dependencies with `pip install -r requirements.txt`.
 3. Start the server with `python -m app.main` (uses `PORT`) or `uvicorn app.main:app --reload --port 5000`.
 4. Open `/docs` for the interactive API documentation.
@@ -41,7 +41,7 @@ Class creation returns `403` for non-teachers; joining returns `403` for non-stu
 
 ## Tasks and AI tutoring
 
-The existing `tasks` and `student_ai_sessions` tables must be present. Apply `migrations/002_task_theory.sql` once before using task routes; it adds the theory text field without replacing existing task data.
+The existing `tasks` and `student_ai_sessions` tables must be present. Apply `migrations/002_task_theory.sql` once before using task routes; it adds the theory text field without replacing existing task data. Apply `migrations/006_task_initial_nodes.sql` to persist each starter-graph node and its initial coordinates in `task_initial_nodes` while preserving the original graph JSON response.
 
 - `POST /classes/{class_id}/tasks` — a class admin creates a task with title, description, theory, optional concept tag, starter/reference graph, test cases, and due date.
 - `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}` — class admins and enrolled students view task content. Student responses omit reference graphs and test cases.
@@ -49,7 +49,11 @@ The existing `tasks` and `student_ai_sessions` tables must be present. Apply `mi
 - `POST /tasks/{task_id}/hints/unlock` — accepts the student's answer and returns an AI-generated hint. The graph and optional client-supplied error context must match the pending question; refresh the question after changing either.
 - `GET /tasks/{task_id}/tutor-session` — loads the student's persisted question/answer/hint history.
 
-`OPENAI_API_KEY` is optional for the rest of the API, but required to generate tutor questions and hints. `OPENAI_MODEL` optionally selects the model and defaults to `gpt-4o-mini`. Tutor calls use short output limits, bounded recent dialogue, and a 30-second request timeout to limit unnecessary token use and waiting. Each question and unlocked hint is a separate model request. Graph snapshots and error context are currently prompt context only: this backend does not yet execute or validate graphs, so they are not authoritative results. The tutor is instructed to ask about the student's graph and avoid revealing answers; local checks reject obvious code/direct-answer patterns and malformed questions. These measures reduce risk but cannot guarantee that a generative model will never reveal a solution.
+`OPENAI_API_KEY` is optional for the rest of the API, but required to generate tutor questions, hints, and eligible class recommendations. `OPENAI_MODEL` optionally selects the model and defaults to `gpt-4o-mini`. Tutor calls use short output limits, bounded recent dialogue, and a 30-second request timeout to limit unnecessary token use and waiting. Each question and unlocked hint is a separate model request. Graph snapshots and error context are currently prompt context only: this backend does not yet execute or validate graphs, so they are not authoritative results. The tutor is instructed to ask about the student's graph and avoid revealing answers; local checks reject obvious code/direct-answer patterns and malformed questions. These measures reduce risk but cannot guarantee that a generative model will never reveal a solution.
+
+## Class analytics
+
+`GET /classes/{class_id}/analytics` provides per-student and aggregate tutoring activity, persisted run/error counts, solve durations when recorded, and common error categories to class admins. `PUT /classes/{class_id}/tasks/{task_id}/students/{student_id}/grade` lets a class admin assign or update a manual grade from 0 to 10. Recommendations are generated only after configurable tutoring activity thresholds are reached; the AI receives anonymous aggregate counts and task concept tags, not student identities or grades. Apply `migrations/004_class_analytics_insights.sql` for class-wide snapshots and `migrations/005_student_analytics_grading.sql` for task start and grade fields. The backend still does not execute graphs or write run/error events: metrics remain unavailable until a trusted evaluator persists `task_events` and `solved_at`; browser error reports are not authoritative.
 
 ## Tests
 

@@ -1,6 +1,6 @@
 # Frontend integration guide
 
-This guide documents the current API contracts for the HackEPS frontend: local email/password authentication, class management, class tasks, and AI tutoring. Accounts are created directly in this API; no external identity provider or Google sign-in is used.
+This guide documents the current API contracts for the HackEPS frontend: local email/password authentication, class management, class tasks, AI tutoring, and class analytics. Accounts are created directly in this API; no external identity provider or Google sign-in is used.
 
 ## Configuration
 
@@ -242,6 +242,8 @@ Creates a task in a class. Only a teacher who is an admin of that class can crea
 
 `title`, `description`, and `theory` are required. `concept_tag`, `starter_graph`, `reference_graph`, `test_cases`, and `due_date` are optional; the due date must be an ISO 8601 timestamp with a timezone. Graph data and test cases are limited in size. The API returns the task's public fields: `id`, `class_id`, `title`, `description`, `theory`, `concept_tag`, `starter_graph`, `due_date`, and `created_at`. **It does not return `reference_graph` or `test_cases`** in student-facing responses, to avoid disclosing solutions or expected outputs.
 
+When a task is created, each object in `starter_graph.nodes` is also stored as one row in `task_initial_nodes`, preserving its array order and complete JSON in `node_data`. String `id`/`type` values are copied to searchable columns; finite top-level numeric `x` and `y` values are saved as `position_x` and `position_y`. The API still returns the original `starter_graph` shape. This is persistence only: it does not define or execute the graph language.
+
 ### `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}`
 
 List all tasks in a class or retrieve one task. Both class admins and enrolled students can read task content. The list is ordered newest first; an empty class returns `[]`.
@@ -278,6 +280,155 @@ These endpoints require a student enrolled in the task's class and an `OPENAI_AP
 `GET /tasks/{task_id}/tutor-session` reloads the student's saved `messages` and `hint_count`. Messages have `role` (`ai` or `student`), `type` (`question`, `answer`, or `hint`), `content`, and `timestamp`. There is no fixed pedagogical hint limit; every question and hint makes an OpenAI request and therefore adds latency and API cost.
 
 The submitted graph and `error_context` currently provide context to the AI only. This backend does not yet execute or validate student graphs, so frontend-provided error text is not an authoritative evaluation result or teacher metric. The API requires a non-empty graph, anchors each pending question/hint to the same snapshot, instructs the model to guide rather than solve, and rejects obvious code or direct-answer patterns. These checks reduce risk but cannot guarantee that natural-language AI output will never reveal a solution; the API fails with `502` rather than returning a response that trips its safety checks.
+
+## Class analytics and teacher recommendations
+
+### `GET /classes/{class_id}/analytics`
+
+Returns one row for every student currently enrolled in the class, including students with no tutor activity. The caller must be a teacher and a `ClassAdmin` for this class. The optional `task_id` must belong to the class; `start_at` and `end_at` must be ISO 8601 timestamps that include a timezone. The period is start-inclusive and end-exclusive; either boundary can be omitted.
+
+```http
+GET /classes/4b1b8268-4d10-4d61-9496-3e9b9f1f0c58/analytics
+Authorization: Bearer <token>
+```
+
+The report contains class totals, per-task totals, and per-student totals with a per-task breakdown. Example (shortened):
+
+```json
+{
+  "class_id": "4b1b8268-4d10-4d61-9496-3e9b9f1f0c58",
+  "filters": {"task_id": null, "start_at": null, "end_at": null},
+  "totals": {
+    "enrolled_students": 2,
+    "active_students": 1,
+    "total_tasks": 1,
+    "tasks_with_activity": 1,
+    "students_with_any_activity": 1,
+    "tasks_with_any_activity": 1,
+    "tutor_sessions": 1,
+    "question_count": 2,
+    "answer_count": 1,
+    "hint_count": 1,
+    "execution_runs": 0,
+    "execution_errors": 0,
+    "common_errors": [],
+    "average_time_to_solve_seconds": null
+  },
+  "tasks": [{
+    "task_id": "4b1b8268-4d10-4d61-9496-3e9b9f1f0c59",
+    "title": "Count the items",
+    "concept_tag": "loops",
+    "active_students": 1,
+    "tutor_sessions": 1,
+    "question_count": 2,
+    "answer_count": 1,
+    "hint_count": 1,
+    "execution_runs": 0,
+    "execution_errors": 0,
+    "execution_metrics_available": false,
+    "common_errors": [],
+    "average_time_to_solve_seconds": null
+  }],
+  "students": [{
+    "student_id": "4b1b8268-4d10-4d61-9496-3e9b9f1f0c60",
+    "full_name": "Ada Lovelace",
+    "tasks_with_tutor_activity": 1,
+    "tutor_sessions": 1,
+    "question_count": 2,
+    "answer_count": 1,
+    "hint_count": 1,
+    "execution_runs": 0,
+    "execution_errors": 0,
+    "execution_metrics_available": false,
+    "average_time_to_solve_seconds": null,
+    "common_errors": [],
+    "tasks": [{
+      "task_id": "4b1b8268-4d10-4d61-9496-3e9b9f1f0c59",
+      "title": "Count the items",
+      "tutor_session_started": true,
+      "question_count": 2,
+      "answer_count": 1,
+      "hint_count": 1,
+      "execution_runs": 0,
+      "execution_errors": 0,
+      "execution_metrics_available": false,
+      "errors": [],
+      "time_to_solve_seconds": null,
+      "teacher_grade": 8.5,
+      "teacher_feedback": "Good reasoning",
+      "graded_at": "2026-11-28T18:00:00Z"
+    }]
+  }],
+  "insight": {
+    "status": "available",
+    "refresh_status": "generated",
+    "objective_summary": "Students are using guided reflection while studying loops.",
+    "detected_patterns": [
+      {
+        "kind": "participation",
+        "pattern": "Students with recorded tutor activity",
+        "affected_students": 1
+      },
+      {
+        "kind": "tutor_activity",
+        "pattern": "Tutor activity recorded for a class task",
+        "task_label": "task_1",
+        "concept_tag": "loops",
+        "affected_students": 1,
+        "question_count": 2,
+        "answer_count": 1,
+        "hint_count": 1
+      },
+      {
+        "kind": "recommendation",
+        "pattern": "Revisit how repetition supports a task goal."
+      }
+    ],
+    "recommendations": ["Revisit how repetition supports a task goal."],
+    "analyzed_events_count": 4,
+    "created_at": "2026-11-28T18:00:00Z"
+  },
+  "execution_metrics_available": false,
+  "duration_metrics_available": false,
+  "unavailable_metrics": ["execution_runs", "execution_errors", "time_to_solve"]
+}
+```
+
+Counter semantics:
+
+- `enrolled_students` is the current enrollment count; all enrolled students are returned regardless of activity.
+- `active_students` counts distinct enrolled students with a tutor session (all-time) or a timestamped tutor message in the requested period.
+- `students_with_any_activity` and `tasks_with_any_activity` also include persisted run events and task start/completion timestamps; the existing `active_students` and `tasks_with_activity` fields remain tutor-activity counts.
+- `tutor_sessions` counts distinct student/task tutor sessions, not individual messages. `tasks_with_activity` counts tasks with at least one such session.
+- `question_count` counts persisted AI tutor messages with `type: "question"`; `answer_count` counts student messages with `type: "answer"`.
+- `hint_count` uses `current_hint_level` for all-time reports. With a time filter, it counts persisted `type: "hint"` messages whose timestamps are within the requested period.
+- The task and student `tutor_sessions` values are the same student/task-pair count for that task. A student's `tasks` array includes zero-valued entries for every task in the report.
+- `execution_runs` counts persisted `RUN_SUCCESS` and `RUN_ERROR` rows in `task_events`; `execution_errors` counts `RUN_ERROR` rows. `common_errors` groups error rows by `error_category` and `error_node_id`. These values count database records only; the API does not validate their source or execute graphs.
+- `execution_metrics_available` is false when the selected report has no run events; in that case, zero error counts mean "no telemetry available", not "the student made zero errors". When it is true, zero errors means no `RUN_ERROR` row was found in the selected period.
+- `time_to_solve_seconds` is calculated from the first recorded task opening to `solved_at`, and is null if either timestamp is absent or invalid. Opening a task as a student records `started_at`; only a trusted evaluator should set `solved_at`. `average_time_to_solve_seconds` averages only tasks with both timestamps.
+- `teacher_grade` is the current teacher-entered grade on a 0–10 scale (one decimal place); it is null until assigned. `teacher_feedback` and `graded_at` accompany it. Current grades are shown regardless of date filters.
+
+`insight.status` is `available`, `insufficient_data`, `not_configured`, or `generation_failed`. `refresh_status` is `generated`, `cached`, `below_threshold`, `not_configured`, `generation_failed`, or `filtered`. If no note exists yet, `objective_summary` is `null`, `recommendations` and `detected_patterns` are empty, and `analyzed_events_count` is `0`. `analyzed_events_count` counts the question, answer, and hint messages used for the saved snapshot. A cached class-wide note may still be returned when filters are used; filtered requests do not trigger a new note.
+
+AI analysis is attempted while loading an unfiltered class report after at least `ANALYTICS_MIN_EVENTS` tutor messages and `ANALYTICS_MIN_ACTIVE_STUDENTS` distinct active students have been recorded, and only after `ANALYTICS_MIN_NEW_EVENTS` additional messages since the previous snapshot. Defaults are 12 events, 3 active students, and 8 new events; the backend can override them in its environment. This is request-triggered, not a background job. OpenAI receives only aggregate counts and task concept tags, never student names, emails, IDs, or tutor transcripts. The AI supplies qualitative guidance; all counts are calculated by the backend, and recommendations do not create or publish tasks. If OpenAI is unavailable or generation fails, statistics still return and the latest saved note is retained when one exists.
+
+The backend still has no graph interpreter or run-recording endpoint. Therefore, execution metrics and solve durations remain unavailable until a trusted backend evaluator writes `task_events` and sets `student_task_progress.solved_at`; do not submit browser-provided error details as authoritative data. Recommendation generation continues to use tutor aggregates only and never assigns grades.
+
+### Teacher-assigned task grade
+
+`PUT /classes/{class_id}/tasks/{task_id}/students/{student_id}/grade` lets a class administrator set or update a student's grade. The task must belong to the class and the student must be enrolled. The grade is manual, between 0 and 10 inclusive, with at most one decimal place; feedback is optional.
+
+```http
+PUT /classes/4b1b8268-4d10-4d61-9496-3e9b9f1f0c58/tasks/4b1b8268-4d10-4d61-9496-3e9b9f1f0c59/students/4b1b8268-4d10-4d61-9496-3e9b9f1f0c60/grade
+Authorization: Bearer <teacher-token>
+Content-Type: application/json
+
+{"grade": 8.5, "feedback": "Good reasoning"}
+```
+
+The response contains `class_id`, `task_id`, `student_id`, `grade`, `feedback`, `graded_by`, and `graded_at`. A `403` means the caller is not a class administrator; `404` means the class, task, or enrollment does not exist; `422` means the grade or feedback is invalid.
+
+Errors: `401` for a missing/invalid token, `403` if the caller is not a class admin, `404` if the class or selected task is not found, and `422` for a timezone-less or invalid period. An AI failure is reported in `insight.refresh_status`, not as an HTTP error.
 
 ## Example using `fetch`
 
@@ -349,6 +500,15 @@ async function createClassTask(token, classId, task) {
     method: "POST",
     body: JSON.stringify(task),
   });
+}
+
+async function getClassAnalytics(token, classId, filters = {}) {
+  const query = new URLSearchParams();
+  if (filters.taskId) query.set("task_id", filters.taskId);
+  if (filters.startAt) query.set("start_at", new Date(filters.startAt).toISOString());
+  if (filters.endAt) query.set("end_at", new Date(filters.endAt).toISOString());
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return apiRequest(`/classes/${classId}/analytics${suffix}`, token);
 }
 
 async function requestHintQuestion(token, taskId, graphSnapshot) {
@@ -426,6 +586,8 @@ For task and tutoring endpoints, also handle these responses:
 | `502` | The AI provider failed or returned an unusable response | Keep the conversation state and let the student retry. |
 | `503` | AI tutoring is not configured on the backend | Show that tutoring is temporarily unavailable; task viewing still works. |
 
+For `GET /classes/{class_id}/analytics`, a recommendation-generation issue does not fail the request; check `insight.status` and `insight.refresh_status`. A `403` means the teacher is not an admin of that class, `404` means the class/task filter does not exist, and `422` means the period is invalid or missing a timezone. The grade route has the same authorization rule and may return `404` for a non-enrolled student or `422` for a grade outside 0–10.
+
 FastAPI may return a structured `detail` array for request-validation errors (`422`), rather than a string.
 
 ## Local development and API docs
@@ -434,4 +596,4 @@ The default API base URL is `http://localhost:5000`. The interactive API referen
 
 The backend enables CORS for the origins in `CORS_ALLOWED_ORIGINS` (default: `http://localhost:3000` and `http://localhost:5173`). Configure the exact frontend origin in the backend environment; do not use a wildcard in production.
 
-The database schema must already be applied to PostgreSQL; the API does not create or migrate tables automatically. The `users`, `classes`, `class_enrollments`, `tasks`, and `student_ai_sessions` tables must exist. Apply `migrations/001_class_admins.sql` for class administration, `migrations/002_task_theory.sql` before using task endpoints, and `migrations/003_local_password_auth.sql` before starting the local-auth version.
+The database schema must already be applied to PostgreSQL; the API does not create or migrate tables automatically. The `users`, `classes`, `class_enrollments`, `tasks`, `student_ai_sessions`, `student_task_progress`, `task_events`, and `class_ai_insights` tables must exist. Apply `migrations/001_class_admins.sql` for class administration, `migrations/002_task_theory.sql` before using task endpoints, `migrations/003_local_password_auth.sql` before starting the local-auth version, `migrations/004_class_analytics_insights.sql` to allow class-wide snapshots, `migrations/005_student_analytics_grading.sql` to add first-open and teacher-grade fields, and `migrations/006_task_initial_nodes.sql` to create and backfill `task_initial_nodes`. The API stores `task_id = null` for a class-wide insight. Apply migrations manually before deploying the updated API.

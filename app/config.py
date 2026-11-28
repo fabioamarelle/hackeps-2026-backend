@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     port: int = 5000
     openai_api_key: SecretStr | None = None
     openai_model: str = "gpt-4o-mini"
+    analytics_min_events: int = Field(default=12, ge=1)
+    analytics_min_active_students: int = Field(default=3, ge=1)
+    analytics_min_new_events: int = Field(default=8, ge=1)
 
     @field_validator("jwt_secret_key")
     @classmethod

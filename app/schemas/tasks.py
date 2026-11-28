@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from math import isfinite
 from typing import Any, Literal
 from uuid import UUID
 
@@ -67,6 +68,25 @@ class CreateTaskRequest(BaseModel):
         cls, value: dict[str, Any] | None
     ) -> dict[str, Any] | None:
         return _validate_graph_size(value)
+
+    @field_validator("starter_graph")
+    @classmethod
+    def validate_initial_nodes(cls, value: dict[str, Any]) -> dict[str, Any]:
+        nodes = value.get("nodes", [])
+        if not isinstance(nodes, list):
+            raise ValueError("Starter graph nodes must be an array")
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ValueError("Each starter graph node must be an object")
+            for coordinate in ("x", "y"):
+                coordinate_value = node.get(coordinate)
+                if coordinate_value is not None and (
+                    isinstance(coordinate_value, bool)
+                    or not isinstance(coordinate_value, (int, float))
+                    or not isfinite(coordinate_value)
+                ):
+                    raise ValueError(f"Node {coordinate} position must be a finite number")
+        return value
 
     @field_validator("test_cases")
     @classmethod
