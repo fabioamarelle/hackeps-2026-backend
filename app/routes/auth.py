@@ -217,12 +217,6 @@ async def seed_analytics(
         await session.rollback()
         import traceback
         return {"status": "error", "message": str(e), "traceback": traceback.format_exc()}
-        "status": "ok",
-        "class_id": str(class_id),
-        "students_count": len(student_ids),
-        "events_added": events_added,
-        "sessions_updated": sessions_updated,
-    }
 
 
 @router.post(
