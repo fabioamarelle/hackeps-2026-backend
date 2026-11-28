@@ -13,11 +13,12 @@ Configure the frontend with these values:
 
 ## Authentication and profile flow
 
-1. For a new account, call `POST /auth/signup` with email, password, role, and full name.
+1. For a new account, call `POST /auth/signup` with email, password, role, and full name. This creates a local API account; there is no Auth0, OAuth, or Google sign-in step.
 2. For an existing account, call `POST /auth/login` with email and password.
-3. Both endpoints return `{ "user": ..., "token": "..." }`. Keep the token in memory where practical and include it as `Authorization: Bearer <token>` on subsequent API requests. The token expires after one day by default; the user must log in again when it expires.
+3. Both endpoints return `{ "user": ..., "token": "..." }`. Keep the token in memory where practical and include it as `Authorization: Bearer <token>` on subsequent API requests. The token is a signed JWT and expires after 24 hours by default; the backend can configure a shorter lifetime with `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` (1–1440 minutes).
+4. There is no refresh-token or server-side logout/revocation endpoint. On logout, discard the token in the frontend; after expiry, the user must log in again.
 
-Passwords must be at least 8 characters and no more than 72 UTF-8 bytes (bcrypt limit). The API normalizes emails to lowercase and rejects duplicate addresses. Password reset and email verification are not implemented yet. Role selection is currently provided by the client, so production deployments should add a trusted teacher-approval policy.
+Passwords are hashed by the backend and must be at least 8 characters and no more than 72 UTF-8 bytes (bcrypt limit). The API normalizes emails to lowercase and rejects duplicate addresses. Password reset and email verification are not implemented yet. Role selection is currently provided by the client, so production deployments should add a trusted teacher-approval policy; do not treat a frontend-selected `teacher` role as proof of staff status.
 
 ## Endpoints
 
@@ -80,7 +81,7 @@ Both successful endpoints return the same shape:
 }
 ```
 
-The JWT contains the user's UUID as `sub`, plus `role`, `email`, issue time, and expiration. Authorization checks load the current user and role from PostgreSQL; do not rely on the role claim for permissions. `avatar_url`, `role`, and `created_at` may be `null` according to the response schema.
+The JWT is signed with HS256 and contains the user's UUID as `sub`, plus `role`, `email`, issue time, and expiration. Authorization checks load the current user and role from PostgreSQL; do not rely on the role claim for permissions. `avatar_url`, `role`, and `created_at` may be `null` according to the response schema.
 
 ## Classes
 
