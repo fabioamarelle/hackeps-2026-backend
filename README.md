@@ -29,6 +29,18 @@ Both endpoints require `Authorization: Bearer <Auth0 access token>`.
 
 The role is limited to `teacher` or `student`, matching the supplied `users` table. Duplicate Auth0 identities or emails return `409`. Access tokens are validated against the tenant's asynchronously fetched and cached JWKS, issuer, audience, expiry, and RS256 algorithm.
 
+## Classes
+
+Apply `migrations/001_class_admins.sql` once to the existing PostgreSQL database before using the class endpoints. It creates the `class_admins` table and makes every existing class creator an admin. The `classes` and `class_enrollments` tables must already exist as described by the database schema; the API does not run migrations automatically.
+
+All class endpoints require an Auth0 bearer access token and a local profile. A profile's `role` is checked in the database.
+
+- `POST /classes` — teachers create a class with `{"name":"Biology 101"}`. The response includes the generated eight-character `join_code`; the creator is automatically added as a class admin.
+- `POST /classes/join` — students join with `{"join_code":"A1B2C3D4"}`. Codes are case-insensitive. Rejoining returns `409`.
+- `POST /classes/{class_id}/admins` — a class admin can appoint another registered teacher with `{"email":"teacher@example.com"}`. Students, unknown users, and non-admin teachers cannot be appointed.
+
+Class creation returns `403` for non-teachers; joining returns `403` for non-students. An invalid class code or unknown class returns `404`.
+
 `OPENAI_API_KEY` is optional. When configured, an `AsyncOpenAI` client is available at `app.state.openai_client` for future AI routes.
 
 ## Tests

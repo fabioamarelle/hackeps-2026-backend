@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.auth import Auth0TokenVerifier
 from app.config import Settings, get_settings
 from app.routes.auth import router as auth_router
+from app.routes.classes import router as classes_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="HackEPS API", lifespan=lifespan)
     app.include_router(auth_router)
+    app.include_router(classes_router)
     return app
 
 
