@@ -2,8 +2,8 @@ fastapi
 uvicorn[standard]
 sqlalchemy[asyncio]
 asyncpg
-pyjwt[crypto]
-httpx
+PyJWT
+bcrypt
 openai
 pydantic-settings
 python-dotenv

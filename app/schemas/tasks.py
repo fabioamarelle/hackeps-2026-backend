@@ -1,0 +1,147 @@
+import json
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _validate_text(value: str, field_name: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{field_name} cannot be blank")
+    return value
+
+
+def _validate_graph_size(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is not None and len(json.dumps(value, ensure_ascii=False, default=str)) > 20000:
+        raise ValueError("Graph snapshot must not exceed 20 KB")
+    return value
+
+
+def _validate_student_graph(value: dict[str, Any]) -> dict[str, Any]:
+    _validate_graph_size(value)
+    nodes = value.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("Graph snapshot must contain at least one student-created node")
+    return value
+
+
+class CreateTaskRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=12000)
+    theory: str = Field(min_length=1, max_length=12000)
+    concept_tag: str | None = Field(default=None, max_length=80)
+    starter_graph: dict[str, Any] = Field(
+        default_factory=lambda: {"nodes": [], "edges": []}
+    )
+    reference_graph: dict[str, Any] | None = None
+    test_cases: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    due_date: datetime | None = None
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        return _validate_text(value, "Title")
+
+    @field_validator("description")
+    @classmethod
+    def strip_description(cls, value: str) -> str:
+        return _validate_text(value, "Description")
+
+    @field_validator("theory")
+    @classmethod
+    def strip_theory(cls, value: str) -> str:
+        return _validate_text(value, "Theory")
+
+    @field_validator("concept_tag")
+    @classmethod
+    def strip_concept_tag(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+    @field_validator("starter_graph", "reference_graph")
+    @classmethod
+    def limit_graphs(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return _validate_graph_size(value)
+
+    @field_validator("test_cases")
+    @classmethod
+    def limit_test_case_size(
+        cls, value: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if len(json.dumps(value, ensure_ascii=False, default=str)) > 20000:
+            raise ValueError("Test cases must not exceed 20 KB")
+        return value
+
+    @field_validator("due_date")
+    @classmethod
+    def require_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Due date must include a timezone")
+        return value
+
+
+class TaskResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    class_id: UUID
+    title: str
+    description: str
+    theory: str
+    concept_tag: str | None
+    starter_graph: dict[str, Any]
+    due_date: datetime | None
+    created_at: datetime
+
+
+class HintQuestionRequest(BaseModel):
+    graph_snapshot: dict[str, Any]
+    error_context: str | None = Field(default=None, max_length=3000)
+
+    @field_validator("graph_snapshot")
+    @classmethod
+    def validate_graph_snapshot(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_student_graph(value)
+
+
+class HintAnswerRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=3000)
+    graph_snapshot: dict[str, Any]
+    error_context: str | None = Field(default=None, max_length=3000)
+
+    @field_validator("answer")
+    @classmethod
+    def strip_answer(cls, value: str) -> str:
+        return _validate_text(value, "Answer")
+
+    @field_validator("graph_snapshot")
+    @classmethod
+    def validate_graph_snapshot(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_student_graph(value)
+
+
+class TutorMessageResponse(BaseModel):
+    role: Literal["ai", "student"]
+    type: Literal["question", "answer", "hint"]
+    content: str
+    timestamp: datetime
+
+
+class HintQuestionResponse(BaseModel):
+    question: str
+    hint_count: int
+
+
+class HintResponse(BaseModel):
+    hint: str
+    hint_count: int
+
+
+class TutorSessionResponse(BaseModel):
+    messages: list[TutorMessageResponse]
+    hint_count: int

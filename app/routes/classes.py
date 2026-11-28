@@ -31,7 +31,7 @@ JOIN_CODE_ALPHABET = string.ascii_uppercase + string.digits
 async def _get_current_user(
     claims: dict[str, Any], session: AsyncSession
 ) -> User:
-    user = await session.scalar(select(User).where(User.auth0_sub == claims["sub"]))
+    user = await session.scalar(select(User).where(User.id == UUID(claims["sub"])))
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

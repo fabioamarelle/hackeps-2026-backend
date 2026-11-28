@@ -11,7 +11,4 @@ class Base(DeclarativeBase):
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     async with request.app.state.session_factory() as session:
-        session.info["auth0_claims_namespace"] = (
-            request.app.state.auth0_claims_namespace
-        )
         yield session

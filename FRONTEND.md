@@ -1,81 +1,86 @@
 # Frontend integration guide
 
-This guide documents the current API contracts for building the HackEPS frontend: Auth0 authentication, local user profiles, class creation, joining a class, and appointing class admins. The API does not collect passwords or create Auth0 accounts; authentication and account creation happen through Auth0.
+This guide documents the current API contracts for the HackEPS frontend: local email/password authentication, class management, class tasks, and AI tutoring. Accounts are created directly in this API; no external identity provider or Google sign-in is used.
 
 ## Configuration
 
-Configure the frontend with these public values:
+Configure the frontend with these values:
 
 - **API base URL:** the address where this FastAPI app is reachable, for example `http://localhost:5000` during local development.
-- **Auth0 domain:** your Auth0 tenant domain.
-- **Auth0 client ID:** the public client ID for your frontend application.
-- **Auth0 API audience:** the API identifier configured in Auth0. Request an access token for this audience; it must match the backend's `AUTH0_AUDIENCE`. If the backend audience is not explicitly configured, it expects `APP_BASE_URL` (default: `http://localhost:5000`).
+- **Allowed browser origin:** add the exact frontend origin to backend `CORS_ALLOWED_ORIGINS` (JSON list), such as `["http://localhost:5173"]`.
 
-The Auth0 client secret, database URL, and other backend secrets must never be included in frontend code. The frontend needs an **access token** for the configured API audience, not an ID token.
+`JWT_SECRET_KEY`, the database URL, and the OpenAI key are backend-only secrets. Never include them in frontend code. The frontend receives a signed bearer token from signup/login and sends it to protected API routes.
 
 ## Authentication and profile flow
 
-1. Use the Auth0 SDK / Universal Login to sign the user in or let them create an Auth0 account. Request an access token for the API audience.
-2. For a first-time user, send the access token to `POST /auth/signup` with the selected role and display name. The API verifies the token and creates a local profile. The role is currently supplied by the client; do not treat frontend role selection as a security boundary. Production teacher approval/role assignment needs a trusted backend policy.
-3. For an existing user, send the access token to `POST /auth/login` to retrieve their local profile.
-4. Include the current access token as a bearer token on every API request. Refresh or re-acquire it through the Auth0 SDK when necessary.
+1. For a new account, call `POST /auth/signup` with email, password, role, and full name.
+2. For an existing account, call `POST /auth/login` with email and password.
+3. Both endpoints return `{ "user": ..., "token": "..." }`. Keep the token in memory where practical and include it as `Authorization: Bearer <token>` on subsequent API requests. The token expires after one day by default; the user must log in again when it expires.
 
-Auth0 signup and API signup are separate: the API's signup route only creates the profile row associated with an already-authenticated Auth0 identity. There is no password-based login route.
+Passwords must be at least 8 characters and no more than 72 UTF-8 bytes (bcrypt limit). The API normalizes emails to lowercase and rejects duplicate addresses. Password reset and email verification are not implemented yet. Role selection is currently provided by the client, so production deployments should add a trusted teacher-approval policy.
 
 ## Endpoints
 
-All paths below are relative to the API base URL. Every endpoint requires `Authorization: Bearer <access-token>` unless otherwise noted; use an Auth0 **access token** for the configured API audience, not an ID token. The API also requires a local profile for class operations.
+All paths below are relative to the API base URL. Only signup and login are public; every other endpoint requires `Authorization: Bearer <token>`. Protected routes require a local user profile.
 
 ### `POST /auth/signup`
 
-Creates a local profile. The verified token must contain `sub` and an `email` claim (or the configured namespaced email claim).
+Creates a local account and returns a signed token.
 
 Request:
 
 ```http
 POST /auth/signup
-Authorization: Bearer <access-token>
 Content-Type: application/json
 ```
 
 ```json
 {
+  "email": "ada@example.com",
+  "password": "a-long-password",
   "role": "student",
   "full_name": "Ada Lovelace"
 }
 ```
 
-`role` must be `student` or `teacher`. `full_name` must contain 1–150 non-whitespace characters.
+`email` must be a valid email address, `password` must contain at least 8 characters and no more than 72 UTF-8 bytes, `role` must be `student` or `teacher`, and `full_name` must contain 1–150 non-whitespace characters. Email is normalized to lowercase.
 
-Success: `201 Created`, with a profile response (see [Profile response](#profile-response)).
+Success: `201 Created`, with the response shown under [Auth response](#auth-response). Existing email: `409 Conflict`.
 
 ### `POST /auth/login`
 
-Looks up the local profile using the authenticated token's Auth0 `sub`. It takes no request body.
+Authenticates with the local email and password, then returns a new signed token.
 
 ```http
 POST /auth/login
-Authorization: Bearer <access-token>
+Content-Type: application/json
 ```
 
-Success: `200 OK`, with a profile response. If the Auth0 user has not created a local profile, the endpoint responds `404`; the frontend should direct them through profile signup.
+```json
+{"email": "ada@example.com", "password": "a-long-password"}
+```
 
-### Profile response
+Success: `200 OK`. Invalid credentials: `401` with a generic message.
 
-Both successful endpoints return:
+### Auth response
+
+Both successful endpoints return the same shape:
 
 ```json
 {
-  "id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-  "email": "ada@example.com",
-  "full_name": "Ada Lovelace",
-  "avatar_url": null,
-  "role": "student",
-  "created_at": "2026-01-15T12:30:00Z"
+  "user": {
+    "id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+    "email": "ada@example.com",
+    "full_name": "Ada Lovelace",
+    "avatar_url": null,
+    "role": "student",
+    "created_at": "2026-01-15T12:30:00Z"
+  },
+  "token": "<signed-jwt>"
 }
 ```
 
-`avatar_url`, `role`, and `created_at` may be `null` according to the response schema. Signup takes the email and Auth0 subject from the verified token; they are not accepted from the request body.
+The JWT contains the user's UUID as `sub`, plus `role`, `email`, issue time, and expiration. Authorization checks load the current user and role from PostgreSQL; do not rely on the role claim for permissions. `avatar_url`, `role`, and `created_at` may be `null` according to the response schema.
 
 ## Classes
 
@@ -187,7 +192,7 @@ Opens a class's basic details. A student must be enrolled; a teacher must be an 
 }
 ```
 
-The detail endpoint currently returns class metadata only; assignment/task content is not implemented yet. Teachers can get the participant list from `GET /classes/managed`.
+The detail endpoint returns class metadata only. Use the task endpoints below to retrieve assignments. Teachers can get the participant list from `GET /classes/managed`.
 
 ### `POST /classes/{class_id}/admins`
 
@@ -213,21 +218,78 @@ The email is trimmed and matched case-insensitively. The target must already hav
 
 The API currently has no endpoint to list class admins, remove admins, leave a class, or edit/delete a class.
 
+## Tasks and AI tutoring
+
+All task and tutoring routes require a bearer access token and a local user profile. Teachers must be admins of the specified class; students must be enrolled in it. Newly created tasks are visible to class members immediately. Apply `migrations/002_task_theory.sql` before using these routes; the existing `tasks` and `student_ai_sessions` tables must already exist.
+
+### `POST /classes/{class_id}/tasks`
+
+Creates a task in a class. Only a teacher who is an admin of that class can create one. A task is available to enrolled students as soon as the request succeeds (`201 Created`).
+
+```json
+{
+  "title": "Count the items",
+  "description": "Build a graph program that counts the items in a list.",
+  "theory": "A loop processes items one at a time. A counter stores how many items have been processed.",
+  "concept_tag": "loops",
+  "starter_graph": {"nodes": [], "edges": []},
+  "reference_graph": {"nodes": [], "edges": []},
+  "test_cases": [{"input": {"items": [1, 2, 3]}, "expected_output": 3}],
+  "due_date": "2026-12-01T23:59:00Z"
+}
+```
+
+`title`, `description`, and `theory` are required. `concept_tag`, `starter_graph`, `reference_graph`, `test_cases`, and `due_date` are optional; the due date must be an ISO 8601 timestamp with a timezone. Graph data and test cases are limited in size. The API returns the task's public fields: `id`, `class_id`, `title`, `description`, `theory`, `concept_tag`, `starter_graph`, `due_date`, and `created_at`. **It does not return `reference_graph` or `test_cases`** in student-facing responses, to avoid disclosing solutions or expected outputs.
+
+### `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}`
+
+List all tasks in a class or retrieve one task. Both class admins and enrolled students can read task content. The list is ordered newest first; an empty class returns `[]`.
+
+### AI question and hint flow
+
+These endpoints require a student enrolled in the task's class and an `OPENAI_API_KEY` configured on the backend. The tutor session is persisted per student and task.
+
+1. `POST /tasks/{task_id}/hints/question` asks one question about the task and the student's current work. `graph_snapshot` is required and must contain a non-empty `nodes` array; send the latest graph from the editor. `error_context` is optional (up to 3,000 characters), but it comes from the client and is not verified by this backend.
+
+   ```json
+   {
+     "graph_snapshot": {"nodes": [{"id": "n1", "type": "repeat"}], "edges": []},
+     "error_context": "The latest run did not produce the expected count."
+   }
+   ```
+
+   Response: `{"question":"What changes after each item is processed?","hint_count":0}`. The question is stored together with the graph and feedback snapshot that produced it.
+
+2. The student answers the pending question with `POST /tasks/{task_id}/hints/unlock`:
+
+   ```json
+   {
+     "answer": "The counter should increase for each item.",
+     "graph_snapshot": {"nodes": [{"id": "n1", "type": "repeat"}], "edges": []},
+     "error_context": "The latest run did not produce the expected count."
+   }
+   ```
+
+   Response: `{"hint":"Check where the counter is updated during each repetition.","hint_count":1}`.
+
+3. After receiving the hint, the student can request another question. The graph and `error_context` submitted to unlock the hint must exactly match those used for its question; if either changed, the API returns `409 Conflict`, so request a fresh question using the current graph first. Requesting the same question twice without changing that context, or unlocking without a pending question, also returns `409 Conflict`.
+
+`GET /tasks/{task_id}/tutor-session` reloads the student's saved `messages` and `hint_count`. Messages have `role` (`ai` or `student`), `type` (`question`, `answer`, or `hint`), `content`, and `timestamp`. There is no fixed pedagogical hint limit; every question and hint makes an OpenAI request and therefore adds latency and API cost.
+
+The submitted graph and `error_context` currently provide context to the AI only. This backend does not yet execute or validate student graphs, so frontend-provided error text is not an authoritative evaluation result or teacher metric. The API requires a non-empty graph, anchors each pending question/hint to the same snapshot, instructs the model to guide rather than solve, and rejects obvious code or direct-answer patterns. These checks reduce risk but cannot guarantee that natural-language AI output will never reveal a solution; the API fails with `502` rather than returning a response that trips its safety checks.
+
 ## Example using `fetch`
 
-Pass the access token returned by the Auth0 SDK. Replace the API URL with the configured base URL.
+Replace the API URL with the configured base URL. Keep the token returned by login/signup and attach it only to protected requests.
 
 ```javascript
 const apiBaseUrl = "http://localhost:5000";
 
-async function createProfile(accessToken, role, fullName) {
+async function signup(email, password, role, fullName) {
   const response = await fetch(`${apiBaseUrl}/auth/signup`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ role, full_name: fullName }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, role, full_name: fullName }),
   });
 
   const result = await response.json();
@@ -237,10 +299,11 @@ async function createProfile(accessToken, role, fullName) {
   return result;
 }
 
-async function getProfile(accessToken) {
+async function login(email, password) {
   const response = await fetch(`${apiBaseUrl}/auth/login`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
   });
 
   const result = await response.json();
@@ -250,44 +313,73 @@ async function getProfile(accessToken) {
   return result;
 }
 
-async function createClass(accessToken, name) {
-  return apiRequest("/classes", accessToken, {
+async function createClass(token, name) {
+  return apiRequest("/classes", token, {
     method: "POST",
     body: JSON.stringify({ name }),
   });
 }
 
-async function joinClass(accessToken, joinCode) {
-  return apiRequest("/classes/join", accessToken, {
+async function joinClass(token, joinCode) {
+  return apiRequest("/classes/join", token, {
     method: "POST",
     body: JSON.stringify({ join_code: joinCode }),
   });
 }
 
-async function getEnrolledClasses(accessToken) {
-  return apiRequest("/classes/enrolled", accessToken);
+async function getEnrolledClasses(token) {
+  return apiRequest("/classes/enrolled", token);
 }
 
-async function getManagedClasses(accessToken) {
-  return apiRequest("/classes/managed", accessToken);
+async function getManagedClasses(token) {
+  return apiRequest("/classes/managed", token);
 }
 
-async function openClass(accessToken, classId) {
-  return apiRequest(`/classes/${classId}`, accessToken);
+async function openClass(token, classId) {
+  return apiRequest(`/classes/${classId}`, token);
 }
 
-async function addClassAdmin(accessToken, classId, email) {
-  return apiRequest(`/classes/${classId}/admins`, accessToken, {
+async function getClassTasks(token, classId) {
+  return apiRequest(`/classes/${classId}/tasks`, token);
+}
+
+async function createClassTask(token, classId, task) {
+  return apiRequest(`/classes/${classId}/tasks`, token, {
+    method: "POST",
+    body: JSON.stringify(task),
+  });
+}
+
+async function requestHintQuestion(token, taskId, graphSnapshot) {
+  return apiRequest(`/tasks/${taskId}/hints/question`, token, {
+    method: "POST",
+    body: JSON.stringify({ graph_snapshot: graphSnapshot }),
+  });
+}
+
+async function unlockHint(token, taskId, answer, graphSnapshot) {
+  return apiRequest(`/tasks/${taskId}/hints/unlock`, token, {
+    method: "POST",
+    body: JSON.stringify({ answer, graph_snapshot: graphSnapshot }),
+  });
+}
+
+async function getTutorSession(token, taskId) {
+  return apiRequest(`/tasks/${taskId}/tutor-session`, token);
+}
+
+async function addClassAdmin(token, classId, email) {
+  return apiRequest(`/classes/${classId}/admins`, token, {
     method: "POST",
     body: JSON.stringify({ email }),
   });
 }
 
-async function apiRequest(path, accessToken, options = {}) {
+async function apiRequest(path, token, options = {}) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
     headers: {
-      Authorization: `Bearer ${accessToken}`,
+      Authorization: `Bearer ${token}`,
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...options.headers,
     },
@@ -307,11 +399,11 @@ Most API errors use a JSON object with a `detail` field. Handle status codes rat
 
 | Status | Meaning | Suggested frontend behavior |
 | --- | --- | --- |
-| `401` | Missing or invalid access token | Re-authenticate or acquire a fresh Auth0 access token. |
-| `404` | No local profile exists for login | Send the user through the profile signup flow. |
-| `409` | An account with this Auth0 identity or email already exists | Treat signup as already completed; attempt login or show an account conflict. |
-| `422` | Invalid request fields, or the token has no required email claim | Validate the form; if the email claim is missing, check the Auth0 token configuration. |
-| `503` | The API could not retrieve Auth0 signing keys, or could not generate a unique class code | Show a temporary service error and allow retry. |
+| `401` | Incorrect email/password or missing, invalid, or expired bearer token | Show a generic login error for credentials; otherwise ask the user to log in again. |
+| `404` | Requested profile, class, or task was not found | Show a not-found message and refresh the relevant view if appropriate. |
+| `409` | Email already registered, membership already exists, or hint-flow conflict | Ask the user to log in for an existing account, or refresh the current flow. |
+| `422` | Invalid signup/login fields or malformed request | Show field-level validation feedback. |
+| `503` | AI tutoring is not configured, or a class code could not be generated | Show a temporary service error and allow retry. |
 
 For class endpoints, also handle these responses:
 
@@ -322,12 +414,23 @@ For class endpoints, also handle these responses:
 | `409` | Student is already enrolled, teacher is already an admin, or a create operation conflicted | Refresh the relevant UI state or explain that the membership already exists. |
 | `422` | Invalid class name, join code, email, or request body | Show field-level validation feedback. |
 
+For task and tutoring endpoints, also handle these responses:
+
+| Status | Meaning | Suggested frontend behavior |
+| --- | --- | --- |
+| `403` | Caller is not a class admin/enrolled student, or has the wrong role | Hide unavailable actions, but still handle the server authorization error. |
+| `404` | Class, task, or local user profile was not found | Show a not-found message and refresh the class/task view if appropriate. |
+| `409` | The student must answer the pending question before continuing the hint flow | Keep the current question visible and submit its answer. |
+| `422` | Invalid task fields, timezone, graph size, or tutoring request | Display field-level validation feedback. |
+| `502` | The AI provider failed or returned an unusable response | Keep the conversation state and let the student retry. |
+| `503` | AI tutoring is not configured on the backend | Show that tutoring is temporarily unavailable; task viewing still works. |
+
 FastAPI may return a structured `detail` array for request-validation errors (`422`), rather than a string.
 
 ## Local development and API docs
 
 The default API base URL is `http://localhost:5000`. The interactive API reference is available at `http://localhost:5000/docs` when the backend is running.
 
-The backend currently does not configure CORS middleware. If the frontend runs on a different origin, use a development proxy or configure the backend to allow the frontend origin before making browser requests directly.
+The backend enables CORS for the origins in `CORS_ALLOWED_ORIGINS` (default: `http://localhost:3000` and `http://localhost:5173`). Configure the exact frontend origin in the backend environment; do not use a wildcard in production.
 
-The database schema must already be applied to PostgreSQL; the API does not create or migrate tables automatically. The `users`, `classes`, and `class_enrollments` tables must exist, and `migrations/001_class_admins.sql` must be applied before using the class endpoints. The migration creates `class_admins` and registers existing class creators as admins.
+The database schema must already be applied to PostgreSQL; the API does not create or migrate tables automatically. The `users`, `classes`, `class_enrollments`, `tasks`, and `student_ai_sessions` tables must exist. Apply `migrations/001_class_admins.sql` for class administration, `migrations/002_task_theory.sql` before using task endpoints, and `migrations/003_local_password_auth.sql` before starting the local-auth version.

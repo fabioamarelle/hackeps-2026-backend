@@ -1,0 +1,358 @@
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth import get_current_claims
+from app.database import get_session
+from app.models import Class, ClassAdmin, ClassEnrollment, StudentAISession, Task, User
+from app.schemas.tasks import (
+    CreateTaskRequest,
+    HintAnswerRequest,
+    HintQuestionRequest,
+    HintQuestionResponse,
+    HintResponse,
+    TaskResponse,
+    TutorSessionResponse,
+)
+from app.services.task_tutor import (
+    TutorGenerationError,
+    generate_hint as generate_ai_hint,
+    generate_hint_question as generate_ai_hint_question,
+)
+
+router = APIRouter(tags=["tasks"])
+
+
+async def _get_current_user(claims: dict[str, Any], session: AsyncSession) -> User:
+    user = await session.scalar(select(User).where(User.id == UUID(claims["sub"])))
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No profile found; complete signup first",
+        )
+    return user
+
+
+async def _ensure_class_access(
+    user: User, class_id: UUID, session: AsyncSession
+) -> None:
+    if user.role == "teacher":
+        membership = await session.scalar(
+            select(ClassAdmin).where(
+                ClassAdmin.class_id == class_id,
+                ClassAdmin.teacher_id == user.id,
+            )
+        )
+    elif user.role == "student":
+        membership = await session.scalar(
+            select(ClassEnrollment).where(
+                ClassEnrollment.class_id == class_id,
+                ClassEnrollment.student_id == user.id,
+            )
+        )
+    else:
+        membership = None
+
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not a member or admin of this class",
+        )
+
+
+async def _get_authorized_task(
+    task_id: UUID, user: User, session: AsyncSession
+) -> Task:
+    task = await session.scalar(select(Task).where(Task.id == task_id))
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
+    await _ensure_class_access(user, task.class_id, session)
+    return task
+
+
+async def _get_tutor_session(
+    student_id: UUID, task_id: UUID, session: AsyncSession
+) -> StudentAISession | None:
+    return await session.scalar(
+        select(StudentAISession)
+        .where(
+            StudentAISession.student_id == student_id,
+            StudentAISession.task_id == task_id,
+        )
+        .with_for_update()
+    )
+
+
+def _new_message(
+    role: str, message_type: str, content: str, **context: Any
+) -> dict[str, Any]:
+    return {
+        "role": role,
+        "type": message_type,
+        "content": content,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        **context,
+    }
+
+
+def _same_pending_context(
+    pending_question: dict[str, Any], graph_snapshot: dict[str, Any], error_context: str | None
+) -> bool:
+    return (
+        pending_question.get("graph_snapshot") == graph_snapshot
+        and pending_question.get("error_context") == error_context
+    )
+
+
+def _get_ai_client(request: Request) -> tuple[Any, str]:
+    client = getattr(request.app.state, "openai_client", None)
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI tutoring is not configured",
+        )
+    return client, getattr(request.app.state, "openai_model", "gpt-4o-mini")
+
+
+def _ai_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="The AI tutor could not generate a response; please retry",
+    )
+
+
+@router.post(
+    "/classes/{class_id}/tasks",
+    response_model=TaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_task(
+    class_id: UUID,
+    payload: CreateTaskRequest,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> Task:
+    teacher = await _get_current_user(claims, session)
+    if teacher.role != "teacher":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only teachers can create tasks",
+        )
+
+    classroom = await session.scalar(select(Class).where(Class.id == class_id))
+    if classroom is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Class not found"
+        )
+    await _ensure_class_access(teacher, class_id, session)
+
+    task = Task(
+        class_id=class_id,
+        title=payload.title,
+        description=payload.description,
+        theory=payload.theory,
+        concept_tag=payload.concept_tag,
+        starter_graph=payload.starter_graph,
+        reference_graph=payload.reference_graph,
+        test_cases=payload.test_cases,
+        due_date=payload.due_date,
+    )
+    session.add(task)
+    await session.commit()
+    await session.refresh(task)
+    return task
+
+
+@router.get(
+    "/classes/{class_id}/tasks", response_model=list[TaskResponse]
+)
+async def list_class_tasks(
+    class_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> list[TaskResponse]:
+    user = await _get_current_user(claims, session)
+    classroom = await session.scalar(select(Class).where(Class.id == class_id))
+    if classroom is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Class not found"
+        )
+    await _ensure_class_access(user, class_id, session)
+
+    result = await session.execute(
+        select(Task)
+        .where(Task.class_id == class_id)
+        .order_by(Task.created_at.desc())
+    )
+    return [TaskResponse.model_validate(row[0]) for row in result.all()]
+
+
+@router.get(
+    "/classes/{class_id}/tasks/{task_id}", response_model=TaskResponse
+)
+async def get_class_task(
+    class_id: UUID,
+    task_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> TaskResponse:
+    user = await _get_current_user(claims, session)
+    task = await session.scalar(
+        select(Task).where(Task.id == task_id, Task.class_id == class_id)
+    )
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
+    await _ensure_class_access(user, class_id, session)
+    return TaskResponse.model_validate(task)
+
+
+@router.get(
+    "/tasks/{task_id}/tutor-session", response_model=TutorSessionResponse
+)
+async def get_task_tutor_session(
+    task_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> TutorSessionResponse:
+    student = await _get_current_user(claims, session)
+    if student.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only students can access a tutor session",
+        )
+    task = await _get_authorized_task(task_id, student, session)
+    ai_session = await _get_tutor_session(student.id, task.id, session)
+    messages = ai_session.messages if ai_session is not None else []
+    return TutorSessionResponse(
+        messages=messages,
+        hint_count=ai_session.current_hint_level if ai_session is not None else 0,
+    )
+
+
+@router.post(
+    "/tasks/{task_id}/hints/question", response_model=HintQuestionResponse
+)
+async def generate_hint_question(
+    task_id: UUID,
+    payload: HintQuestionRequest,
+    request: Request,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> HintQuestionResponse:
+    student = await _get_current_user(claims, session)
+    if student.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only students can request tutoring",
+        )
+    task = await _get_authorized_task(task_id, student, session)
+    ai_session = await _get_tutor_session(student.id, task.id, session)
+    history = ai_session.messages if ai_session is not None else []
+    if (
+        history
+        and history[-1].get("type") == "question"
+        and _same_pending_context(history[-1], payload.graph_snapshot, payload.error_context)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Answer the pending tutor question or change your graph before requesting another",
+        )
+
+    client, model = _get_ai_client(request)
+    try:
+        question = await generate_ai_hint_question(
+            client,
+            model=model,
+            task=task,
+            graph_snapshot=payload.graph_snapshot,
+            error_context=payload.error_context,
+            history=history,
+        )
+    except TutorGenerationError as error:
+        raise _ai_error() from error
+
+    next_messages = [
+        *history,
+        _new_message(
+            "ai",
+            "question",
+            question,
+            graph_snapshot=payload.graph_snapshot,
+            error_context=payload.error_context,
+        ),
+    ]
+    if ai_session is None:
+        ai_session = StudentAISession(
+            student_id=student.id,
+            task_id=task.id,
+            messages=next_messages,
+            current_hint_level=0,
+        )
+        session.add(ai_session)
+    else:
+        ai_session.messages = next_messages
+    await session.commit()
+    return HintQuestionResponse(question=question, hint_count=ai_session.current_hint_level)
+
+
+@router.post("/tasks/{task_id}/hints/unlock", response_model=HintResponse)
+async def unlock_task_hint(
+    task_id: UUID,
+    payload: HintAnswerRequest,
+    request: Request,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> HintResponse:
+    student = await _get_current_user(claims, session)
+    if student.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only students can unlock hints",
+        )
+    task = await _get_authorized_task(task_id, student, session)
+    ai_session = await _get_tutor_session(student.id, task.id, session)
+    history = ai_session.messages if ai_session is not None else []
+    if not history or history[-1].get("type") != "question":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Request and answer a tutor question before unlocking a hint",
+        )
+
+    question = history[-1]["content"]
+    if not _same_pending_context(history[-1], payload.graph_snapshot, payload.error_context):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your graph or execution feedback changed; request a new tutor question for the current state",
+        )
+    client, model = _get_ai_client(request)
+    try:
+        hint = await generate_ai_hint(
+            client,
+            model=model,
+            task=task,
+            question=question,
+            answer=payload.answer,
+            graph_snapshot=payload.graph_snapshot,
+            error_context=payload.error_context,
+            history=history,
+        )
+    except TutorGenerationError as error:
+        raise _ai_error() from error
+
+    hint_count = ai_session.current_hint_level + 1
+    ai_session.messages = [
+        *history,
+        _new_message("student", "answer", payload.answer),
+        _new_message("ai", "hint", hint),
+    ]
+    ai_session.current_hint_level = hint_count
+    await session.commit()
+    return HintResponse(hint=hint, hint_count=hint_count)

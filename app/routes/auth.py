@@ -1,56 +1,53 @@
-from typing import Any
+import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import get_current_claims
 from app.database import get_session
 from app.models import User
-from app.schemas.auth import SignupRequest, UserResponse
+from app.schemas.auth import AuthResponse, LoginRequest, SignupRequest
+from app.security import create_access_token, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+_DUMMY_PASSWORD_HASH = hash_password("invalid-login-timing-placeholder")
 
 
-def _token_claim(claims: dict[str, Any], name: str, namespace: str) -> Any:
-    return claims.get(name) or claims.get(f"{namespace}{name}")
+def _auth_response(request: Request, user: User) -> AuthResponse:
+    access_token = create_access_token(
+        user.id,
+        user.email,
+        user.role,
+        request.app.state.jwt_secret_key,
+        expires_in_minutes=request.app.state.jwt_access_token_expire_minutes,
+    )
+    return AuthResponse(token=access_token, user=user)
 
 
 @router.post(
-    "/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED
+    "/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED
 )
 async def signup(
     payload: SignupRequest,
-    claims: dict[str, Any] = Depends(get_current_claims),
+    request: Request,
     session: AsyncSession = Depends(get_session),
-) -> User:
-    auth0_sub = claims["sub"]
-    email = _token_claim(
-        claims, "email", session.info.get("auth0_claims_namespace", "")
-    )
-    if not isinstance(email, str) or not email:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="The access token must include an email claim",
-        )
-
+) -> AuthResponse:
     existing_user = await session.scalar(
-        select(User).where((User.auth0_sub == auth0_sub) | (User.email == email))
+        select(User).where(func.lower(User.email) == payload.email)
     )
     if existing_user is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this identity or email already exists",
+            detail="An account with this email already exists",
         )
 
-    namespace = session.info.get("auth0_claims_namespace", "")
-    avatar_url = _token_claim(claims, "picture", namespace)
     user = User(
-        auth0_sub=auth0_sub,
-        email=email,
+        email=payload.email,
         full_name=payload.full_name,
-        avatar_url=avatar_url if isinstance(avatar_url, str) else None,
+        password_hash=await asyncio.to_thread(
+            hash_password, payload.password.get_secret_value()
+        ),
         role=payload.role,
     )
     session.add(user)
@@ -60,21 +57,29 @@ async def signup(
         await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this identity or email already exists",
+            detail="An account with this email already exists",
         ) from error
     await session.refresh(user)
-    return user
+    return _auth_response(request, user)
 
 
-@router.post("/login", response_model=UserResponse)
+@router.post("/login", response_model=AuthResponse)
 async def login(
-    claims: dict[str, Any] = Depends(get_current_claims),
+    payload: LoginRequest,
+    request: Request,
     session: AsyncSession = Depends(get_session),
-) -> User:
-    user = await session.scalar(select(User).where(User.auth0_sub == claims["sub"]))
-    if user is None:
+) -> AuthResponse:
+    user = await session.scalar(
+        select(User).where(func.lower(User.email) == payload.email)
+    )
+    candidate_hash = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
+    valid_password = await asyncio.to_thread(
+        verify_password, payload.password.get_secret_value(), candidate_hash
+    )
+    if user is None or not valid_password:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No profile found; complete signup first",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    return user
+    return _auth_response(request, user)

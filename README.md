@@ -1,39 +1,37 @@
-# HackEPS API starter
+# HackEPS API
 
-FastAPI starter for Auth0-backed login and signup with async PostgreSQL access. The API does not collect passwords: the client performs authentication and signup with Auth0 Universal Login, then sends the resulting access token to this API.
+FastAPI backend with local email/password registration and login, async PostgreSQL access, class management, tasks, and AI tutoring. Passwords are stored as salted bcrypt hashes; successful signup and login return a short-lived bearer token for the other API routes.
 
 ## Setup
 
-1. Copy `.env.example` to `.env` and set the database URL, Auth0 domain, and API audience. Keep `.env` private; rotate any credentials that have been shared publicly.
+1. Configure `.env` in the project root with `DATABASE_URL` and a new random `JWT_SECRET_KEY` of at least 32 bytes. For example, generate one with `openssl rand -hex 32`. Add `CORS_ALLOWED_ORIGINS` as a JSON list of the frontend origins, such as `["http://localhost:5173"]`. Add `OPENAI_API_KEY` to enable AI-generated tutor questions and hints; optionally set `OPENAI_MODEL` (defaults to `gpt-4o-mini`). Keep `.env` private.
 2. Install dependencies with `pip install -r requirements.txt`.
 3. Start the server with `python -m app.main` (uses `PORT`) or `uvicorn app.main:app --reload --port 5000`.
 4. Open `/docs` for the interactive API documentation.
 
 `DATABASE_URL` may be a standard PostgreSQL URL with `sslmode=require`; the application converts it to the SQLAlchemy `asyncpg` URL format. The existing database schema must be applied separately; this starter does not create or migrate tables automatically.
 
-Configure an Auth0 API to use RS256 and set `AUTH0_AUDIENCE` to that API's identifier. When it is omitted, `APP_BASE_URL` is used as the expected token audience, so the Auth0 API identifier and the audience requested by the client must match that URL. `APP_BASE_URL` defaults to `http://localhost:5000`. The access token must contain `sub` and an email claim. If using a namespaced email claim, set `AUTH0_CLAIMS_NAMESPACE` to the namespace prefix. An optional namespaced `picture` claim is saved as `avatar_url`.
-
-`AUTH0_CLIENT_SECRET` and `AUTH0_SECRET` are not used by this API: it validates Auth0 RS256 access tokens using the tenant's public JWKS and never uses a shared secret to verify tokens. Do not commit credentials or use an ID token in place of an API access token.
-
 ## Auth endpoints
 
-Both endpoints require `Authorization: Bearer <Auth0 access token>`.
+Neither endpoint requires a token. Both accept passwords over HTTPS; the backend never stores them in plaintext.
 
-- `POST /auth/signup` creates the local `users` profile. The verified token supplies the Auth0 `sub` and email; the JSON body selects a role and provides the profile name:
+- `POST /auth/signup` creates a local account:
 
   ```json
-  {"role": "student", "full_name": "Ada Lovelace"}
+  {"email": "ada@example.com", "password": "a-long-password", "role": "student", "full_name": "Ada Lovelace"}
   ```
 
-- `POST /auth/login` finds and returns the existing profile for the token's Auth0 `sub`. It returns `404` until the local signup endpoint has created a profile.
+- `POST /auth/login` accepts `{"email":"ada@example.com","password":"a-long-password"}`.
 
-The role is limited to `teacher` or `student`, matching the supplied `users` table. Duplicate Auth0 identities or emails return `409`. Access tokens are validated against the tenant's asynchronously fetched and cached JWKS, issuer, audience, expiry, and RS256 algorithm.
+Both return `{ "user": ..., "token": "..." }`. Send the token as `Authorization: Bearer <token>` on class and task requests. Tokens use HS256 and expire after `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` (default 1440 minutes / one day, maximum 1440). Set `JWT_SECRET_KEY` to a private, random secret; signup requires a password of 8–72 UTF-8 bytes. Email addresses are normalized to lowercase, and duplicate emails return `409`.
+
+Apply `migrations/003_local_password_auth.sql` before running the new auth code. It adds `password_hash`, removes the obsolete identity-subject column, and adds a case-insensitive email uniqueness index. Existing profiles are preserved, but accounts created through the former provider have no local password and cannot log in until a secure password recovery/onboarding process is provided; this API does not yet include password reset or email verification. The role is still selected during signup (`teacher` or `student`), so production deployments should add a trusted teacher-approval policy.
 
 ## Classes
 
 Apply `migrations/001_class_admins.sql` once to the existing PostgreSQL database before using the class endpoints. It creates the `class_admins` table and makes every existing class creator an admin. The `classes` and `class_enrollments` tables must already exist as described by the database schema; the API does not run migrations automatically.
 
-All class endpoints require an Auth0 bearer access token and a local profile. A profile's `role` is checked in the database.
+All class endpoints require a valid local bearer token and a local profile. A profile's `role` is checked in the database.
 
 - `POST /classes` — teachers create a class with `{"name":"Biology 101"}`. The response includes the generated eight-character `join_code`; the creator is automatically added as a class admin.
 - `POST /classes/join` — students join with `{"join_code":"A1B2C3D4"}`. Codes are case-insensitive. Rejoining returns `409`.
@@ -41,8 +39,18 @@ All class endpoints require an Auth0 bearer access token and a local profile. A 
 
 Class creation returns `403` for non-teachers; joining returns `403` for non-students. An invalid class code or unknown class returns `404`.
 
-`OPENAI_API_KEY` is optional. When configured, an `AsyncOpenAI` client is available at `app.state.openai_client` for future AI routes.
+## Tasks and AI tutoring
+
+The existing `tasks` and `student_ai_sessions` tables must be present. Apply `migrations/002_task_theory.sql` once before using task routes; it adds the theory text field without replacing existing task data.
+
+- `POST /classes/{class_id}/tasks` — a class admin creates a task with title, description, theory, optional concept tag, starter/reference graph, test cases, and due date.
+- `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}` — class admins and enrolled students view task content. Student responses omit reference graphs and test cases.
+- `POST /tasks/{task_id}/hints/question` — asks one contextual question about the task and the student's latest non-empty graph snapshot.
+- `POST /tasks/{task_id}/hints/unlock` — accepts the student's answer and returns an AI-generated hint. The graph and optional client-supplied error context must match the pending question; refresh the question after changing either.
+- `GET /tasks/{task_id}/tutor-session` — loads the student's persisted question/answer/hint history.
+
+`OPENAI_API_KEY` is optional for the rest of the API, but required to generate tutor questions and hints. `OPENAI_MODEL` optionally selects the model and defaults to `gpt-4o-mini`. Tutor calls use short output limits, bounded recent dialogue, and a 30-second request timeout to limit unnecessary token use and waiting. Each question and unlocked hint is a separate model request. Graph snapshots and error context are currently prompt context only: this backend does not yet execute or validate graphs, so they are not authoritative results. The tutor is instructed to ask about the student's graph and avoid revealing answers; local checks reject obvious code/direct-answer patterns and malformed questions. These measures reduce risk but cannot guarantee that a generative model will never reveal a solution.
 
 ## Tests
 
-Run the focused token-verification tests with `pytest`.
+Run the test suite with `pytest -q`.

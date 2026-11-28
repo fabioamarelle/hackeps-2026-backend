@@ -70,14 +70,26 @@ class FakeResult:
         return self.rows
 
 
+def make_user(role: str, **values: object) -> User:
+    user_values: dict[str, object] = {
+        "id": uuid4(),
+        "email": "user@example.com",
+        "full_name": "Test User",
+        "password_hash": None,
+        "role": role,
+    }
+    user_values.update(values)
+    return User(**user_values)  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
 async def test_teacher_creates_class_and_is_added_as_admin() -> None:
-    teacher = User(id=uuid4(), auth0_sub="auth0|teacher", role="teacher")
+    teacher = make_user("teacher")
     session = FakeSession([teacher, None])
 
     classroom = await create_class(
         CreateClassRequest(name="  Biology  "),
-        claims={"sub": teacher.auth0_sub},
+        claims={"sub": str(teacher.id)},
         session=session,  # type: ignore[arg-type]
     )
 
@@ -95,7 +107,7 @@ async def test_teacher_creates_class_and_is_added_as_admin() -> None:
 
 @pytest.mark.asyncio
 async def test_student_joins_using_normalized_class_code() -> None:
-    student = User(id=uuid4(), auth0_sub="auth0|student", role="student")
+    student = make_user("student")
     classroom = Class(
         id=uuid4(), teacher_id=uuid4(), name="Biology", join_code="AB12CD34"
     )
@@ -103,7 +115,7 @@ async def test_student_joins_using_normalized_class_code() -> None:
 
     enrollment = await join_class(
         JoinClassRequest(join_code=" ab12cd34 "),
-        claims={"sub": student.auth0_sub},
+        claims={"sub": str(student.id)},
         session=session,  # type: ignore[arg-type]
     )
 
@@ -114,7 +126,7 @@ async def test_student_joins_using_normalized_class_code() -> None:
 
 @pytest.mark.asyncio
 async def test_student_can_list_enrolled_classes() -> None:
-    student = User(id=uuid4(), auth0_sub="auth0|student", role="student")
+    student = make_user("student")
     classroom = Class(
         id=uuid4(), teacher_id=uuid4(), name="Biology", join_code="AB12CD34",
         created_at=datetime.now(timezone.utc),
@@ -127,7 +139,7 @@ async def test_student_can_list_enrolled_classes() -> None:
     session = FakeSession([student], execute_results=[[(classroom, enrollment)]])
 
     classes = await list_enrolled_classes(
-        claims={"sub": student.auth0_sub}, session=session  # type: ignore[arg-type]
+        claims={"sub": str(student.id)}, session=session  # type: ignore[arg-type]
     )
 
     assert len(classes) == 1
@@ -137,11 +149,8 @@ async def test_student_can_list_enrolled_classes() -> None:
 
 @pytest.mark.asyncio
 async def test_teacher_can_list_managed_classes_with_student_participants() -> None:
-    teacher = User(id=uuid4(), auth0_sub="auth0|teacher", role="teacher")
-    student = User(
-        id=uuid4(), auth0_sub="auth0|student", role="student",
-        full_name="Ada Lovelace", email="ada@example.com",
-    )
+    teacher = make_user("teacher")
+    student = make_user("student", full_name="Ada Lovelace", email="ada@example.com")
     classroom = Class(
         id=uuid4(), teacher_id=teacher.id, name="Biology", join_code="AB12CD34",
         created_at=datetime.now(timezone.utc),
@@ -157,7 +166,7 @@ async def test_teacher_can_list_managed_classes_with_student_participants() -> N
     )
 
     classes = await list_managed_classes(
-        claims={"sub": teacher.auth0_sub}, session=session  # type: ignore[arg-type]
+        claims={"sub": str(teacher.id)}, session=session  # type: ignore[arg-type]
     )
 
     assert len(classes) == 1
@@ -169,7 +178,7 @@ async def test_teacher_can_list_managed_classes_with_student_participants() -> N
 
 @pytest.mark.asyncio
 async def test_student_can_open_an_enrolled_class() -> None:
-    student = User(id=uuid4(), auth0_sub="auth0|student", role="student")
+    student = make_user("student")
     classroom = Class(
         id=uuid4(), teacher_id=uuid4(), name="Biology", join_code="AB12CD34",
         created_at=datetime.now(timezone.utc),
@@ -179,7 +188,7 @@ async def test_student_can_open_an_enrolled_class() -> None:
 
     result = await get_class(
         classroom.id,
-        claims={"sub": student.auth0_sub},
+        claims={"sub": str(student.id)},
         session=session,  # type: ignore[arg-type]
     )
 
@@ -188,7 +197,7 @@ async def test_student_can_open_an_enrolled_class() -> None:
 
 @pytest.mark.asyncio
 async def test_student_cannot_open_a_class_they_have_not_joined() -> None:
-    student = User(id=uuid4(), auth0_sub="auth0|student", role="student")
+    student = make_user("student")
     classroom = Class(
         id=uuid4(), teacher_id=uuid4(), name="Biology", join_code="AB12CD34",
         created_at=datetime.now(timezone.utc),
@@ -197,7 +206,7 @@ async def test_student_cannot_open_a_class_they_have_not_joined() -> None:
     with pytest.raises(HTTPException) as error:
         await get_class(
             classroom.id,
-            claims={"sub": student.auth0_sub},
+            claims={"sub": str(student.id)},
             session=FakeSession([student, classroom, None]),  # type: ignore[arg-type]
         )
 
@@ -206,19 +215,17 @@ async def test_student_cannot_open_a_class_they_have_not_joined() -> None:
 
 @pytest.mark.asyncio
 async def test_teacher_can_add_registered_teacher_as_class_admin() -> None:
-    creator = User(id=uuid4(), auth0_sub="auth0|creator", role="teacher")
+    creator = make_user("teacher")
     classroom = Class(
         id=uuid4(), teacher_id=creator.id, name="Biology", join_code="AB12CD34"
     )
-    target_teacher = User(
-        id=uuid4(), auth0_sub="auth0|another", email="other@example.com", role="teacher"
-    )
+    target_teacher = make_user("teacher", email="other@example.com")
     session = FakeSession([creator, classroom, object(), target_teacher, None])
 
     assignment = await add_class_admin(
         classroom.id,
         AddClassAdminRequest(email=" OTHER@example.com "),
-        claims={"sub": creator.auth0_sub},
+        claims={"sub": str(creator.id)},
         session=session,  # type: ignore[arg-type]
     )
 
@@ -229,12 +236,12 @@ async def test_teacher_can_add_registered_teacher_as_class_admin() -> None:
 
 @pytest.mark.asyncio
 async def test_student_cannot_create_a_class() -> None:
-    student = User(id=uuid4(), auth0_sub="auth0|student", role="student")
+    student = make_user("student")
 
     with pytest.raises(HTTPException) as error:
         await create_class(
             CreateClassRequest(name="Biology"),
-            claims={"sub": student.auth0_sub},
+            claims={"sub": str(student.id)},
             session=FakeSession([student]),  # type: ignore[arg-type]
         )
 
@@ -243,12 +250,12 @@ async def test_student_cannot_create_a_class() -> None:
 
 @pytest.mark.asyncio
 async def test_teacher_cannot_join_as_a_student() -> None:
-    teacher = User(id=uuid4(), auth0_sub="auth0|teacher", role="teacher")
+    teacher = make_user("teacher")
 
     with pytest.raises(HTTPException) as error:
         await join_class(
             JoinClassRequest(join_code="AB12CD34"),
-            claims={"sub": teacher.auth0_sub},
+            claims={"sub": str(teacher.id)},
             session=FakeSession([teacher]),  # type: ignore[arg-type]
         )
 
@@ -257,7 +264,7 @@ async def test_teacher_cannot_join_as_a_student() -> None:
 
 @pytest.mark.asyncio
 async def test_non_admin_teacher_cannot_appoint_another_admin() -> None:
-    teacher = User(id=uuid4(), auth0_sub="auth0|teacher", role="teacher")
+    teacher = make_user("teacher")
     classroom = Class(
         id=uuid4(), teacher_id=uuid4(), name="Biology", join_code="AB12CD34"
     )
@@ -267,7 +274,7 @@ async def test_non_admin_teacher_cannot_appoint_another_admin() -> None:
         await add_class_admin(
             classroom.id,
             AddClassAdminRequest(email="other@example.com"),
-            claims={"sub": teacher.auth0_sub},
+            claims={"sub": str(teacher.id)},
             session=session,  # type: ignore[arg-type]
         )
 
