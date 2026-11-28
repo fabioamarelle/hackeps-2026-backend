@@ -83,10 +83,10 @@ async def seed_analytics(
         classes_result = await session.execute(
             select(Class).where(Class.name.ilike("%Algorithmic Foundations%"))
         )
-        classroom = classes_result.scalar_one_or_none()
+        classroom = classes_result.scalars().first()
         if not classroom:
             classes_result = await session.execute(select(Class).limit(1))
-            classroom = classes_result.scalar_one_or_none()
+            classroom = classes_result.scalars().first()
             if not classroom:
                 return {"status": "error", "message": "No class found"}
 
