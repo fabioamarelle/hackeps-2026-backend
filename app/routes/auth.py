@@ -38,7 +38,23 @@ async def run_migrations(
         "ALTER TABLE student_task_progress ADD COLUMN IF NOT EXISTS teacher_feedback TEXT;",
         "ALTER TABLE student_task_progress ADD COLUMN IF NOT EXISTS graded_by UUID REFERENCES users(id) ON DELETE SET NULL;",
         "ALTER TABLE student_task_progress ADD COLUMN IF NOT EXISTS graded_at TIMESTAMPTZ;",
-        "ALTER TABLE class_ai_insights ALTER COLUMN task_id DROP NOT NULL;"
+        "ALTER TABLE class_ai_insights ALTER COLUMN task_id DROP NOT NULL;",
+        """
+        CREATE TABLE IF NOT EXISTS task_events (
+            id UUID DEFAULT gen_random_uuid(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            class_id UUID NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+            task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            student_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            event_type VARCHAR(30) NOT NULL,
+            error_category VARCHAR(50),
+            error_node_id VARCHAR(100),
+            error_detail TEXT,
+            hint_level INTEGER,
+            graph_snapshot JSONB,
+            PRIMARY KEY (id, created_at)
+        );
+        """
     ]
     try:
         for stmt in statements:
