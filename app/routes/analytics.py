@@ -1,10 +1,10 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import column, func, select, true
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -230,39 +230,36 @@ async def get_class_analytics(
     task_ids = [task.id for task in tasks]
     if student_ids and task_ids:
         session_result = await session.execute(
-            select(
-                StudentAISession.student_id.label("student_id"),
-                StudentAISession.task_id.label("task_id"),
-                StudentAISession.current_hint_level.label("current_hint_level"),
-            ).where(
+            select(StudentAISession).where(
                 StudentAISession.student_id.in_(student_ids),
                 StudentAISession.task_id.in_(task_ids),
             )
         )
-        session_rows = session_result.all()
-
-        tutor_messages = func.jsonb_array_elements(
-            StudentAISession.messages
-        ).table_valued(column("value", JSONB)).lateral("tutor_message")
-        message_value = tutor_messages.c.value
-        message_type = message_value["type"].as_string()
-        message_result = await session.execute(
-            select(
-                StudentAISession.student_id.label("student_id"),
-                StudentAISession.task_id.label("task_id"),
-                message_value["role"].as_string().label("message_role"),
-                message_type.label("message_type"),
-                message_value["timestamp"].as_string().label("message_timestamp"),
-            )
-            .select_from(StudentAISession)
-            .join(tutor_messages, true())
-            .where(
-                StudentAISession.student_id.in_(student_ids),
-                StudentAISession.task_id.in_(task_ids),
-                message_type.in_(["question", "answer", "hint"]),
-            )
-        )
-        message_rows = message_result.all()
+        ai_sessions = session_result.scalars().all()
+        session_rows = ai_sessions
+        for ai_session in ai_sessions:
+            if not isinstance(ai_session.messages, list):
+                continue
+            for message in ai_session.messages:
+                if not isinstance(message, dict):
+                    continue
+                message_role = message.get("role")
+                message_type = message.get("type")
+                if (
+                    not isinstance(message_role, str)
+                    or not isinstance(message_type, str)
+                    or message_type not in {"question", "answer", "hint"}
+                ):
+                    continue
+                message_rows.append(
+                    SimpleNamespace(
+                        student_id=ai_session.student_id,
+                        task_id=ai_session.task_id,
+                        message_role=message_role,
+                        message_type=message_type,
+                        message_timestamp=message.get("timestamp"),
+                    )
+                )
 
         execution_statement = select(TaskEvent).where(
             TaskEvent.class_id == class_id,

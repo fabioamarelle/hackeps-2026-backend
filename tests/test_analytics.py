@@ -31,6 +31,9 @@ class FakeResult:
     def all(self) -> list[object]:
         return self.rows
 
+    def scalars(self) -> "FakeResult":
+        return self
+
 
 class FakeSession:
     def __init__(
@@ -121,42 +124,37 @@ def make_tutor_activity_session(
         SimpleNamespace(student_id=student_id, full_name=name)
         for student_id, name in students
     ]
-    tutor_sessions = [
-        SimpleNamespace(
-            student_id=student_id,
-            task_id=task_id,
-            current_hint_level=cycles,
-        )
-        for student_id, _ in students
-    ]
-    message_events = []
+    tutor_sessions = []
     for student_id, _ in students:
+        messages = []
         for cycle in range(cycles):
-            message_events.extend(
+            messages.extend(
                 [
-                    make_message(
-                        student_id,
-                        task_id,
-                        "ai",
-                        "question",
-                        f"2026-11-01T0{cycle}:00:00Z",
-                    ),
-                    make_message(
-                        student_id,
-                        task_id,
-                        "student",
-                        "answer",
-                        f"2026-11-01T0{cycle}:01:00Z",
-                    ),
-                    make_message(
-                        student_id,
-                        task_id,
-                        "ai",
-                        "hint",
-                        f"2026-11-01T0{cycle}:02:00Z",
-                    ),
+                    {
+                        "role": "ai",
+                        "type": "question",
+                        "timestamp": f"2026-11-01T0{cycle}:00:00Z",
+                    },
+                    {
+                        "role": "student",
+                        "type": "answer",
+                        "timestamp": f"2026-11-01T0{cycle}:01:00Z",
+                    },
+                    {
+                        "role": "ai",
+                        "type": "hint",
+                        "timestamp": f"2026-11-01T0{cycle}:02:00Z",
+                    },
                 ]
             )
+        tutor_sessions.append(
+            SimpleNamespace(
+                student_id=student_id,
+                task_id=task_id,
+                current_hint_level=cycles,
+                messages=messages,
+            )
+        )
     session = FakeSession(
         [
             teacher,
@@ -168,7 +166,6 @@ def make_tutor_activity_session(
             roster_rows,
             [(task,)],
             tutor_sessions,
-            message_events,
             [],
             [],
         ],
@@ -497,9 +494,15 @@ async def test_class_admin_can_query_analytics_and_filters_are_returned() -> Non
                     student_id=student_id,
                     task_id=task_id,
                     current_hint_level=1,
+                    messages=[
+                        {
+                            "role": "ai",
+                            "type": "hint",
+                            "timestamp": "2026-11-01T12:00:00Z",
+                        }
+                    ],
                 )
             ],
-            [make_message(student_id, task_id, "ai", "hint", "2026-11-01T12:00:00Z")],
             [],
             [],
         ],
@@ -521,6 +524,51 @@ async def test_class_admin_can_query_analytics_and_filters_are_returned() -> Non
     assert response.students[0].full_name == "Ada"
     assert response.execution_metrics_available is False
     assert response.duration_metrics_available is False
+
+
+@pytest.mark.asyncio
+async def test_class_analytics_handles_tutor_sessions_with_no_messages() -> None:
+    teacher = make_user("teacher")
+    classroom = Class(
+        id=uuid4(), teacher_id=teacher.id, name="Biology", join_code="AB12CD34"
+    )
+    student_id = uuid4()
+    task_id = uuid4()
+    session = FakeSession(
+        [
+            teacher,
+            classroom,
+            ClassAdmin(class_id=classroom.id, teacher_id=teacher.id),
+            None,
+        ],
+        [
+            [SimpleNamespace(student_id=student_id, full_name="Ada")],
+            [(SimpleNamespace(id=task_id, title="Loops"),)],
+            [
+                SimpleNamespace(
+                    student_id=student_id,
+                    task_id=task_id,
+                    current_hint_level=0,
+                    messages=[],
+                )
+            ],
+            [],
+            [],
+        ],
+    )
+
+    response = await get_class_analytics(
+        class_id=classroom.id,
+        request=make_request(),
+        claims={"sub": str(teacher.id)},
+        session=session,  # type: ignore[arg-type]
+    )
+
+    assert response.totals.question_count == 0
+    assert response.totals.answer_count == 0
+    assert response.totals.hint_count == 0
+    assert response.students[0].tasks_with_tutor_activity == 1
+    assert response.students[0].tutor_sessions == 1
 
 
 @pytest.mark.asyncio
