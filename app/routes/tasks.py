@@ -15,6 +15,7 @@ from app.models import (
     StudentAISession,
     StudentTaskProgress,
     Task,
+    TaskEvent,
     TaskInitialNode,
     User,
 )
@@ -24,6 +25,8 @@ from app.schemas.tasks import (
     HintQuestionRequest,
     HintQuestionResponse,
     HintResponse,
+    RecordExecutionRequest,
+    RecordExecutionResponse,
     TaskResponse,
     TutorSessionResponse,
 )
@@ -407,3 +410,35 @@ async def unlock_task_hint(
     ai_session.current_hint_level = hint_count
     await session.commit()
     return HintResponse(hint=hint, hint_count=hint_count)
+
+
+@router.post("/tasks/{task_id}/executions", response_model=RecordExecutionResponse)
+async def record_task_execution(
+    task_id: UUID,
+    payload: RecordExecutionRequest,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> RecordExecutionResponse:
+    user = await _get_current_user(claims, session)
+    task = await session.scalar(select(Task).where(Task.id == task_id))
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
+    await _ensure_class_access(user, task.class_id, session)
+
+    event = TaskEvent(
+        class_id=task.class_id,
+        task_id=task.id,
+        student_id=user.id,
+        event_type=payload.event_type,
+        error_category=payload.error_category,
+        error_node_id=payload.error_node_id,
+        error_detail=payload.error_detail,
+        graph_snapshot=payload.graph_snapshot,
+        created_at=datetime.now(timezone.utc),
+    )
+    session.add(event)
+    await session.commit()
+
+    return RecordExecutionResponse(recorded=True, event_type=payload.event_type)

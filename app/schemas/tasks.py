@@ -162,6 +162,19 @@ class HintResponse(BaseModel):
     hint_count: int
 
 
+class RecordExecutionRequest(BaseModel):
+    event_type: Literal["RUN_SUCCESS", "RUN_ERROR"]
+    error_category: str | None = Field(default=None, max_length=50)
+    error_node_id: str | None = Field(default=None, max_length=100)
+    error_detail: str | None = Field(default=None, max_length=2000)
+    graph_snapshot: dict[str, Any] | None = None
+
+
+class RecordExecutionResponse(BaseModel):
+    recorded: bool
+    event_type: str
+
+
 class TutorSessionResponse(BaseModel):
     messages: list[TutorMessageResponse]
     hint_count: int
