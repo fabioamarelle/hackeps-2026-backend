@@ -118,6 +118,9 @@ class TaskResponse(BaseModel):
     test_cases: list[dict[str, Any]] = Field(default_factory=list)
     due_date: datetime | None
     created_at: datetime
+    student_status: str | None = None
+    student_grade: float | None = None
+    student_feedback: str | None = None
 
 
 class HintQuestionRequest(BaseModel):

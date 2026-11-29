@@ -225,7 +225,41 @@ async def list_class_tasks(
         .where(Task.class_id == class_id)
         .order_by(Task.created_at.desc())
     )
-    return [TaskResponse.model_validate(row[0]) for row in result.all()]
+    tasks = [row[0] for row in result.all()]
+
+    # If student, attach their personal progress/grade to each task
+    progress_map = {}
+    if user.role == "student":
+        progress_result = await session.execute(
+            select(StudentTaskProgress).where(
+                StudentTaskProgress.student_id == user.id,
+                StudentTaskProgress.task_id.in_([t.id for t in tasks]) if tasks else False,
+            )
+        )
+        for p in progress_result.scalars().all():
+            progress_map[p.task_id] = p
+
+    responses = []
+    for t in tasks:
+        p = progress_map.get(t.id)
+        resp = TaskResponse(
+            id=t.id,
+            class_id=t.class_id,
+            title=t.title,
+            description=t.description,
+            theory=t.theory,
+            concept_tag=t.concept_tag,
+            starter_graph=t.starter_graph,
+            test_cases=t.test_cases,
+            due_date=t.due_date,
+            created_at=t.created_at,
+            student_status=p.status if p else None,
+            student_grade=float(p.teacher_grade) if p and p.teacher_grade is not None else None,
+            student_feedback=p.teacher_feedback if p else None,
+        )
+        responses.append(resp)
+
+    return responses
 
 
 @router.get(
@@ -246,6 +280,9 @@ async def get_class_task(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
         )
     await _ensure_class_access(user, class_id, session)
+    student_grade = None
+    student_status = None
+    student_feedback = None
     if user.role == "student":
         progress = await session.scalar(
             select(StudentTaskProgress)
@@ -256,18 +293,26 @@ async def get_class_task(
             .with_for_update()
         )
         if progress is None:
-            session.add(
-                StudentTaskProgress(
-                    student_id=user.id,
-                    task_id=task.id,
-                    started_at=datetime.now(timezone.utc),
-                )
+            progress = StudentTaskProgress(
+                student_id=user.id,
+                task_id=task.id,
+                started_at=datetime.now(timezone.utc),
             )
+            session.add(progress)
             await session.commit()
         elif progress.started_at is None:
             progress.started_at = datetime.now(timezone.utc)
             await session.commit()
-    return TaskResponse.model_validate(task)
+
+        student_status = progress.status
+        student_grade = float(progress.teacher_grade) if progress.teacher_grade is not None else None
+        student_feedback = progress.teacher_feedback
+
+    resp = TaskResponse.model_validate(task)
+    resp.student_status = student_status
+    resp.student_grade = student_grade
+    resp.student_feedback = student_feedback
+    return resp
 
 
 @router.get(
@@ -508,6 +553,59 @@ async def get_task_draft(
     )
 
 
+@router.get(
+    "/classes/{class_id}/tasks/{task_id}/students/{student_id}/submission",
+    response_model=StudentDraftResponse,
+)
+async def get_student_submission(
+    class_id: UUID,
+    task_id: UUID,
+    student_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> StudentDraftResponse:
+    teacher = await _get_current_user(claims, session)
+    if teacher.role != "teacher":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only teachers can inspect student implementations",
+        )
+    await _ensure_class_access(teacher, class_id, session)
+
+    task = await session.scalar(
+        select(Task).where(Task.id == task_id, Task.class_id == class_id)
+    )
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+
+    progress = await session.scalar(
+        select(StudentTaskProgress).where(
+            StudentTaskProgress.student_id == student_id,
+            StudentTaskProgress.task_id == task_id,
+        )
+    )
+    if progress is None:
+        return StudentDraftResponse(
+            graph={"nodes": [], "edges": []},
+            status="not_started",
+            hints_used_count=0,
+            attempts_count=0,
+            started_at=None,
+            solved_at=None,
+        )
+
+    return StudentDraftResponse(
+        graph=progress.current_graph or {"nodes": [], "edges": []},
+        status=progress.status,
+        hints_used_count=progress.hints_used_count,
+        attempts_count=progress.attempts_count,
+        started_at=progress.started_at,
+        solved_at=progress.solved_at,
+        teacher_grade=float(progress.teacher_grade) if progress.teacher_grade is not None else None,
+        teacher_feedback=progress.teacher_feedback,
+    )
+
+
 @router.put(
     "/tasks/{task_id}/draft", response_model=StudentDraftResponse
 )
@@ -547,6 +645,59 @@ async def save_task_draft(
 
     await session.commit()
     await session.refresh(progress)
+
+    return StudentDraftResponse(
+        graph=progress.current_graph or {"nodes": [], "edges": []},
+        status=progress.status,
+        hints_used_count=progress.hints_used_count,
+        attempts_count=progress.attempts_count,
+        started_at=progress.started_at,
+        solved_at=progress.solved_at,
+        teacher_grade=float(progress.teacher_grade) if progress.teacher_grade is not None else None,
+        teacher_feedback=progress.teacher_feedback,
+    )
+
+
+@router.get(
+    "/classes/{class_id}/tasks/{task_id}/students/{student_id}/submission",
+    response_model=StudentDraftResponse,
+)
+async def get_student_submission(
+    class_id: UUID,
+    task_id: UUID,
+    student_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> StudentDraftResponse:
+    teacher = await _get_current_user(claims, session)
+    if teacher.role != "teacher":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only teachers can inspect student implementations",
+        )
+    await _ensure_class_access(teacher, class_id, session)
+
+    task = await session.scalar(
+        select(Task).where(Task.id == task_id, Task.class_id == class_id)
+    )
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+
+    progress = await session.scalar(
+        select(StudentTaskProgress).where(
+            StudentTaskProgress.student_id == student_id,
+            StudentTaskProgress.task_id == task_id,
+        )
+    )
+    if progress is None:
+        return StudentDraftResponse(
+            graph={"nodes": [], "edges": []},
+            status="not_started",
+            hints_used_count=0,
+            attempts_count=0,
+            started_at=None,
+            solved_at=None,
+        )
 
     return StudentDraftResponse(
         graph=progress.current_graph or {"nodes": [], "edges": []},
