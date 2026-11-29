@@ -115,6 +115,7 @@ class TaskResponse(BaseModel):
     theory: str
     concept_tag: str | None
     starter_graph: dict[str, Any]
+    test_cases: list[dict[str, Any]] = Field(default_factory=list)
     due_date: datetime | None
     created_at: datetime
 
@@ -173,6 +174,22 @@ class RecordExecutionRequest(BaseModel):
 class RecordExecutionResponse(BaseModel):
     recorded: bool
     event_type: str
+
+
+class SaveDraftRequest(BaseModel):
+    graph: dict[str, Any]
+    status: Literal["in_progress", "solved"] | None = None
+
+
+class StudentDraftResponse(BaseModel):
+    graph: dict[str, Any]
+    status: str
+    hints_used_count: int
+    attempts_count: int
+    started_at: datetime | None
+    solved_at: datetime | None
+    teacher_grade: float | None = None
+    teacher_feedback: str | None = None
 
 
 class TutorSessionResponse(BaseModel):

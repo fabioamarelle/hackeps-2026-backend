@@ -27,6 +27,8 @@ from app.schemas.tasks import (
     HintResponse,
     RecordExecutionRequest,
     RecordExecutionResponse,
+    SaveDraftRequest,
+    StudentDraftResponse,
     TaskResponse,
     TutorSessionResponse,
 )
@@ -439,6 +441,120 @@ async def record_task_execution(
         created_at=datetime.now(timezone.utc),
     )
     session.add(event)
+
+    # Auto-update student progress and attempts
+    if user.role == "student":
+        progress = await session.scalar(
+            select(StudentTaskProgress).where(
+                StudentTaskProgress.student_id == user.id,
+                StudentTaskProgress.task_id == task.id,
+            )
+        )
+        if progress is not None:
+            progress.attempts_count += 1
+            if payload.graph_snapshot:
+                progress.current_graph = payload.graph_snapshot
+            if payload.event_type == "RUN_SUCCESS":
+                progress.status = "solved"
+                if progress.solved_at is None:
+                    progress.solved_at = datetime.now(timezone.utc)
+                if progress.teacher_grade is None:
+                    progress.teacher_grade = 10.0
+
     await session.commit()
 
     return RecordExecutionResponse(recorded=True, event_type=payload.event_type)
+
+
+@router.get(
+    "/tasks/{task_id}/draft", response_model=StudentDraftResponse
+)
+async def get_task_draft(
+    task_id: UUID,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> StudentDraftResponse:
+    user = await _get_current_user(claims, session)
+    task = await session.scalar(select(Task).where(Task.id == task_id))
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _ensure_class_access(user, task.class_id, session)
+
+    progress = await session.scalar(
+        select(StudentTaskProgress).where(
+            StudentTaskProgress.student_id == user.id,
+            StudentTaskProgress.task_id == task.id,
+        )
+    )
+    if progress is None:
+        return StudentDraftResponse(
+            graph={"nodes": [], "edges": []},
+            status="in_progress",
+            hints_used_count=0,
+            attempts_count=0,
+            started_at=None,
+            solved_at=None,
+        )
+
+    return StudentDraftResponse(
+        graph=progress.current_graph or {"nodes": [], "edges": []},
+        status=progress.status,
+        hints_used_count=progress.hints_used_count,
+        attempts_count=progress.attempts_count,
+        started_at=progress.started_at,
+        solved_at=progress.solved_at,
+        teacher_grade=float(progress.teacher_grade) if progress.teacher_grade is not None else None,
+        teacher_feedback=progress.teacher_feedback,
+    )
+
+
+@router.put(
+    "/tasks/{task_id}/draft", response_model=StudentDraftResponse
+)
+async def save_task_draft(
+    task_id: UUID,
+    payload: SaveDraftRequest,
+    claims: dict[str, Any] = Depends(get_current_claims),
+    session: AsyncSession = Depends(get_session),
+) -> StudentDraftResponse:
+    user = await _get_current_user(claims, session)
+    task = await session.scalar(select(Task).where(Task.id == task_id))
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _ensure_class_access(user, task.class_id, session)
+
+    progress = await session.scalar(
+        select(StudentTaskProgress).where(
+            StudentTaskProgress.student_id == user.id,
+            StudentTaskProgress.task_id == task.id,
+        )
+    )
+    if progress is None:
+        progress = StudentTaskProgress(
+            student_id=user.id,
+            task_id=task.id,
+            current_graph=payload.graph,
+            status=payload.status or "in_progress",
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(progress)
+    else:
+        progress.current_graph = payload.graph
+        if payload.status:
+            progress.status = payload.status
+            if payload.status == "solved" and progress.solved_at is None:
+                progress.solved_at = datetime.now(timezone.utc)
+
+    await session.commit()
+    await session.refresh(progress)
+
+    return StudentDraftResponse(
+        graph=progress.current_graph or {"nodes": [], "edges": []},
+        status=progress.status,
+        hints_used_count=progress.hints_used_count,
+        attempts_count=progress.attempts_count,
+        started_at=progress.started_at,
+        solved_at=progress.solved_at,
+        teacher_grade=float(progress.teacher_grade) if progress.teacher_grade is not None else None,
+        teacher_feedback=progress.teacher_feedback,
+    )
