@@ -1,3 +1,4 @@
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -49,6 +50,30 @@ def _validate_period(start_at: datetime | None, end_at: datetime | None) -> None
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="end_at must be later than start_at",
         )
+
+
+def _iter_tutor_message_events(ai_sessions: Iterable[Any]) -> Iterator[Any]:
+    for ai_session in ai_sessions:
+        if not isinstance(ai_session.messages, list):
+            continue
+        for message in ai_session.messages:
+            if not isinstance(message, dict):
+                continue
+            message_role = message.get("role")
+            message_type = message.get("type")
+            if (
+                not isinstance(message_role, str)
+                or not isinstance(message_type, str)
+                or message_type not in {"question", "answer", "hint"}
+            ):
+                continue
+            yield SimpleNamespace(
+                student_id=ai_session.student_id,
+                task_id=ai_session.task_id,
+                message_role=message_role,
+                message_type=message_type,
+                message_timestamp=message.get("timestamp"),
+            )
 
 
 async def _get_or_generate_insight(
@@ -214,54 +239,60 @@ async def get_class_analytics(
     )
     roster = [(row.student_id, row.full_name) for row in roster_result.all()]
 
-    task_statement = select(Task).where(Task.class_id == class_id)
+    task_statement = select(Task.id, Task.title, Task.concept_tag).where(
+        Task.class_id == class_id
+    )
     if task_id is not None:
         task_statement = task_statement.where(Task.id == task_id)
-    task_result = await session.execute(task_statement.order_by(Task.created_at, Task.id))
-    tasks = [row[0] for row in task_result.all()]
+    task_result = await session.execute(
+        task_statement.order_by(Task.created_at, Task.id)
+    )
+    tasks = [
+        SimpleNamespace(id=row.id, title=row.title, concept_tag=row.concept_tag)
+        for row in task_result.all()
+    ]
     if task_id is not None and not tasks:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
 
     session_rows: list[Any] = []
-    message_rows: list[Any] = []
+    message_rows: Iterable[Any] = ()
     execution_rows: list[Any] = []
     progress_rows: list[Any] = []
     student_ids = [student_id for student_id, _ in roster]
     task_ids = [task.id for task in tasks]
     if student_ids and task_ids:
         session_result = await session.execute(
-            select(StudentAISession).where(
+            select(
+                StudentAISession.student_id,
+                StudentAISession.task_id,
+                StudentAISession.current_hint_level,
+                StudentAISession.messages,
+            ).where(
                 StudentAISession.student_id.in_(student_ids),
                 StudentAISession.task_id.in_(task_ids),
             )
         )
-        ai_sessions = session_result.scalars().all()
-        session_rows = ai_sessions
-        for ai_session in ai_sessions:
-            if not isinstance(ai_session.messages, list):
-                continue
-            for message in ai_session.messages:
-                if not isinstance(message, dict):
-                    continue
-                message_role = message.get("role")
-                message_type = message.get("type")
-                if (
-                    not isinstance(message_role, str)
-                    or not isinstance(message_type, str)
-                    or message_type not in {"question", "answer", "hint"}
-                ):
-                    continue
-                message_rows.append(
-                    SimpleNamespace(
-                        student_id=ai_session.student_id,
-                        task_id=ai_session.task_id,
-                        message_role=message_role,
-                        message_type=message_type,
-                        message_timestamp=message.get("timestamp"),
-                    )
-                )
+        session_rows = [
+            SimpleNamespace(
+                student_id=row.student_id,
+                task_id=row.task_id,
+                current_hint_level=row.current_hint_level,
+                messages=row.messages,
+            )
+            for row in session_result.all()
+        ]
+        message_rows = _iter_tutor_message_events(session_rows)
 
-        execution_statement = select(TaskEvent).where(
+        execution_statement = select(
+            TaskEvent.student_id,
+            TaskEvent.task_id,
+            TaskEvent.event_type,
+            TaskEvent.error_category,
+            TaskEvent.error_node_id,
+            TaskEvent.created_at,
+        ).where(
             TaskEvent.class_id == class_id,
             TaskEvent.student_id.in_(student_ids),
             TaskEvent.task_id.in_(task_ids),
@@ -276,15 +307,44 @@ async def get_class_analytics(
                 TaskEvent.created_at < end_at
             )
         execution_result = await session.execute(execution_statement)
-        execution_rows = [row[0] for row in execution_result.all()]
+        execution_rows = [
+            SimpleNamespace(
+                student_id=row.student_id,
+                task_id=row.task_id,
+                event_type=row.event_type,
+                error_category=row.error_category,
+                error_node_id=row.error_node_id,
+                created_at=row.created_at,
+            )
+            for row in execution_result.all()
+        ]
 
         progress_result = await session.execute(
-            select(StudentTaskProgress).where(
+            select(
+                StudentTaskProgress.student_id,
+                StudentTaskProgress.task_id,
+                StudentTaskProgress.started_at,
+                StudentTaskProgress.solved_at,
+                StudentTaskProgress.teacher_grade,
+                StudentTaskProgress.teacher_feedback,
+                StudentTaskProgress.graded_at,
+            ).where(
                 StudentTaskProgress.student_id.in_(student_ids),
                 StudentTaskProgress.task_id.in_(task_ids),
             )
         )
-        progress_rows = [row[0] for row in progress_result.all()]
+        progress_rows = [
+            SimpleNamespace(
+                student_id=row.student_id,
+                task_id=row.task_id,
+                started_at=row.started_at,
+                solved_at=row.solved_at,
+                teacher_grade=row.teacher_grade,
+                teacher_feedback=row.teacher_feedback,
+                graded_at=row.graded_at,
+            )
+            for row in progress_result.all()
+        ]
 
     report = build_class_analytics(
         class_id=class_id,

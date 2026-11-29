@@ -44,7 +44,7 @@ Class creation returns `403` for non-teachers; joining returns `403` for non-stu
 The existing `tasks` and `student_ai_sessions` tables must be present. Apply `migrations/002_task_theory.sql` once before using task routes; it adds the theory text field without replacing existing task data. Apply `migrations/006_task_initial_nodes.sql` to persist each starter-graph node and its initial coordinates in `task_initial_nodes` while preserving the original graph JSON response.
 
 - `POST /classes/{class_id}/tasks` — a class admin creates a task with title, description, theory, optional concept tag, starter/reference graph, test cases, and due date.
-- `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}` — class admins and enrolled students view task content. Student responses omit reference graphs and test cases.
+- `GET /classes/{class_id}/tasks` and `GET /classes/{class_id}/tasks/{task_id}` — class admins and enrolled students view task content, including configured `test_cases` for the frontend runner. Responses omit `reference_graph`; because expected outputs are sent to the browser, they are not secret or authoritative evaluation results.
 - `POST /tasks/{task_id}/hints/question` — asks one contextual question about the task and the student's latest non-empty graph snapshot.
 - `POST /tasks/{task_id}/hints/unlock` — accepts the student's answer and returns an AI-generated hint. The graph and optional client-supplied error context must match the pending question; refresh the question after changing either.
 - `GET /tasks/{task_id}/tutor-session` — loads the student's persisted question/answer/hint history.
@@ -58,3 +58,17 @@ The existing `tasks` and `student_ai_sessions` tables must be present. Apply `mi
 ## Tests
 
 Run the test suite with `pytest -q`.
+
+## Local API latency check
+
+Start the API locally, then use `scripts/benchmark_api.py` to make one warm-up request followed by up to 25 sequential, read-only `GET` requests. It reports mean, p50, p95, min/max latency, status codes, and average response size. It only targets `127.0.0.1`; it has no configurable host, concurrency, or write endpoint. The analytics option applies a period filter so the GET does not trigger OpenAI recommendation generation. This measures the local API, database, network stack, and response transfer together; it is a smoke benchmark, not a production load test.
+
+For protected routes, set `BENCHMARK_BEARER_TOKEN` to a short-lived local test token. For example, in PowerShell:
+
+```powershell
+$env:BENCHMARK_BEARER_TOKEN = "short-lived-token"
+python scripts/benchmark_api.py --endpoint class-analytics --class-id 11111111-2222-4333-8444-555555555555 --iterations 10
+Remove-Item Env:BENCHMARK_BEARER_TOKEN
+```
+
+Available endpoints are `openapi`, `classes-managed`, `classes-enrolled`, `class-tasks`, `class-analytics`, and `tutor-session`. Class/task IDs are required for the corresponding endpoint.

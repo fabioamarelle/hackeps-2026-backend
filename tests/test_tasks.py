@@ -36,6 +36,9 @@ class FakeResult:
     def all(self) -> list[object]:
         return self.rows
 
+    def scalars(self) -> "FakeResult":
+        return self
+
 
 def make_user(role: str) -> User:
     return User(
@@ -95,6 +98,7 @@ async def test_first_student_task_open_records_start_time_only_once() -> None:
         description="Build a loop",
         theory="Loops repeat steps.",
         starter_graph={"nodes": [], "edges": []},
+        test_cases=[],
         created_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
     )
     membership = ClassEnrollment(class_id=class_id, student_id=student.id)
@@ -233,7 +237,7 @@ async def test_enrolled_student_can_list_class_tasks() -> None:
     )
     session = FakeSession(
         [student, classroom, ClassEnrollment(class_id=classroom.id, student_id=student.id)],
-        execute_results=[[(task,)]],
+        execute_results=[[(task,)], []],
     )
 
     tasks = await list_class_tasks(
@@ -244,7 +248,7 @@ async def test_enrolled_student_can_list_class_tasks() -> None:
 
     assert len(tasks) == 1
     assert tasks[0].id == task.id
-    assert not hasattr(tasks[0], "test_cases")
+    assert tasks[0].test_cases == [{"expected_output": "secret"}]
     assert not hasattr(tasks[0], "reference_graph")
 
 

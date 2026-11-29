@@ -240,7 +240,7 @@ Creates a task in a class. Only a teacher who is an admin of that class can crea
 }
 ```
 
-`title`, `description`, and `theory` are required. `concept_tag`, `starter_graph`, `reference_graph`, `test_cases`, and `due_date` are optional; the due date must be an ISO 8601 timestamp with a timezone. Graph data and test cases are limited in size. The API returns the task's public fields: `id`, `class_id`, `title`, `description`, `theory`, `concept_tag`, `starter_graph`, `due_date`, and `created_at`. **It does not return `reference_graph` or `test_cases`** in student-facing responses, to avoid disclosing solutions or expected outputs.
+`title`, `description`, and `theory` are required. `concept_tag`, `starter_graph`, `reference_graph`, `test_cases`, and `due_date` are optional; the due date must be an ISO 8601 timestamp with a timezone. Graph data and test cases are limited in size. Task responses include `test_cases` for the frontend's current local runner, but omit `reference_graph`. Since students receive the expected outputs in `test_cases`, those values are inspectable in the browser and must not be treated as secret or as trusted evaluation; backend graph execution is not implemented.
 
 When a task is created, each object in `starter_graph.nodes` is also stored as one row in `task_initial_nodes`, preserving its array order and complete JSON in `node_data`. String `id`/`type` values are copied to searchable columns; finite top-level numeric `x` and `y` values are saved as `position_x` and `position_y`. The API still returns the original `starter_graph` shape. This is persistence only: it does not define or execute the graph language.
 

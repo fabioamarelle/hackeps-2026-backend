@@ -1,6 +1,7 @@
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -51,7 +52,7 @@ def build_class_analytics(
     roster: list[tuple[UUID, str]],
     tasks: list[Any],
     sessions: list[Any],
-    message_events: list[Any],
+    message_events: Iterable[Any],
     start_at: datetime | None,
     end_at: datetime | None,
     execution_events: list[Any] | None = None,

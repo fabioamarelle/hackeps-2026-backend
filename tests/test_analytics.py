@@ -43,6 +43,7 @@ class FakeSession:
     ) -> None:
         self.scalar_results = iter(scalar_results)
         self.execute_results = iter(execute_results or [])
+        self.statements: list[object] = []
         self.added: list[object] = []
         self.commits = 0
         self.rollbacks = 0
@@ -52,6 +53,7 @@ class FakeSession:
 
     async def execute(self, statement: object) -> FakeResult:
         statement.compile(dialect=postgresql.dialect())  # type: ignore[attr-defined]
+        self.statements.append(statement)
         return FakeResult(next(self.execute_results))
 
     def add(self, instance: object) -> None:
@@ -164,7 +166,7 @@ def make_tutor_activity_session(
         ],
         [
             roster_rows,
-            [(task,)],
+            [task],
             tutor_sessions,
             [],
             [],
@@ -488,7 +490,7 @@ async def test_class_admin_can_query_analytics_and_filters_are_returned() -> Non
         ],
         [
             [SimpleNamespace(student_id=student_id, full_name="Ada")],
-            [(SimpleNamespace(id=task_id, title="Loops"),)],
+            [SimpleNamespace(id=task_id, title="Loops", concept_tag=None)],
             [
                 SimpleNamespace(
                     student_id=student_id,
@@ -543,7 +545,7 @@ async def test_class_analytics_handles_tutor_sessions_with_no_messages() -> None
         ],
         [
             [SimpleNamespace(student_id=student_id, full_name="Ada")],
-            [(SimpleNamespace(id=task_id, title="Loops"),)],
+            [SimpleNamespace(id=task_id, title="Loops", concept_tag=None)],
             [
                 SimpleNamespace(
                     student_id=student_id,
@@ -569,6 +571,24 @@ async def test_class_analytics_handles_tutor_sessions_with_no_messages() -> None
     assert response.totals.hint_count == 0
     assert response.students[0].tasks_with_tutor_activity == 1
     assert response.students[0].tutor_sessions == 1
+    compiled_statements = [
+        str(statement.compile(dialect=postgresql.dialect()))
+        for statement in session.statements
+    ]
+    tasks_query = next(sql for sql in compiled_statements if "FROM tasks" in sql)
+    sessions_query = next(
+        sql for sql in compiled_statements if "FROM student_ai_sessions" in sql
+    )
+    events_query = next(sql for sql in compiled_statements if "FROM task_events" in sql)
+    progress_query = next(
+        sql for sql in compiled_statements if "FROM student_task_progress" in sql
+    )
+    assert "reference_graph" not in tasks_query
+    assert "test_cases" not in tasks_query
+    assert "diagnosed_misconception" not in sessions_query
+    assert "graph_snapshot" not in events_query
+    assert "error_detail" not in events_query
+    assert "current_graph" not in progress_query
 
 
 @pytest.mark.asyncio
